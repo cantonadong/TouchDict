@@ -165,7 +165,7 @@
     text("error", state.Message || "查询失败，请重试");
     show("error", kind === 4);
     text("status", state.Message);
-    show("status", kind === 2 && !!state.Message);
+    show("status", (kind === 2 || kind === 6) && !!state.Message);
     show("suggestion-card", kind === 5);
     const suggestions = $("suggestions");
     const values = state.Suggestions || [];
@@ -210,6 +210,7 @@
     }
   };
 
+  window.addEventListener("focus", () => window.touchdict.focusSearch());
   input.addEventListener("click", () => { if (!composing) input.select(); });
   input.addEventListener("focus", () => { if (!composing) input.select(); });
   input.addEventListener("compositionstart", () => { composing = true; });

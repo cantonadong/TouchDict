@@ -23,6 +23,9 @@ impl Backend {
         })
     }
     pub fn lookup(&self, c: &Config, s: &Selection) -> Result<Answer> {
+        self.lookup_once(c, s, None)
+    }
+    fn lookup_once(&self, c: &Config, s: &Selection, correction: Option<&str>) -> Result<Answer> {
         let name = c
             .model
             .strip_prefix("chatgpt:")
@@ -33,7 +36,13 @@ impl Backend {
             .lock()
             .map_err(|_| anyhow::anyhow!("授权服务不可用"))?
             .token()?;
-        let body = json!({"model":name,"instructions":model::INSTRUCTIONS,"input":[{"role":"user","content":model::prompt(s)}],"store":false,"stream":true});
+        let mut input = model::prompt(s);
+        if let Some(reason) = correction {
+            input.push_str(&format!(
+                "\n上次生成的结果未通过校验：{reason}。请重新生成完整 JSON，补齐对应结果类型的必填字段。明显拼写错误应返回 suggestions 和正确的完整查询词语，不要为错拼生成释义或例句。仅 definition 类型的词语结果需要英文例句，例句必须包含 selection 的完整原词，不得改用其变形；可调整句子主语或使用情态动词来保证语法自然。"
+            ));
+        }
+        let body = json!({"model":name,"instructions":model::INSTRUCTIONS,"input":[{"role":"user","content":input}],"store":false,"stream":true});
         let response = self
             .http
             .post("https://api.openai.com/v1/responses")
@@ -47,11 +56,17 @@ impl Backend {
                 let lower = detail.to_lowercase();
                 let reason = if timed_out {
                     "请求超时"
-                } else if lower.contains("dns") || lower.contains("resolve") || lower.contains("11001") {
+                } else if lower.contains("dns")
+                    || lower.contains("resolve")
+                    || lower.contains("11001")
+                {
                     "域名解析失败"
                 } else if lower.contains("certificate") || lower.contains("cert") {
                     "HTTPS 证书验证失败"
-                } else if lower.contains("10013") || lower.contains("permission denied") || lower.contains("access denied") {
+                } else if lower.contains("10013")
+                    || lower.contains("permission denied")
+                    || lower.contains("access denied")
+                {
                     "网络访问被阻止，请检查 SimpleWall 的 TouchDict 放行规则"
                 } else {
                     "连接失败，请检查网络或 SimpleWall 放行规则"
@@ -108,7 +123,17 @@ impl Backend {
                                 }
                             }
                         }
-                        return model::parse_answer(&output, s);
+                        let answer = model::parse_answer(&output, s);
+                        if let Err(error) = &answer {
+                            crate::diagnostics::record(&format!(
+                                "Dictionary validation failed: {error}; correction={}",
+                                correction.is_some()
+                            ));
+                            if correction.is_none() {
+                                return self.lookup_once(c, s, Some(&error.to_string()));
+                            }
+                        }
+                        return answer;
                     }
                     "response.failed" | "response.incomplete" | "error" => {
                         bail!("Codex 查询失败，额度受限或结果不完整，请稍后重试")

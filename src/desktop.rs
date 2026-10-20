@@ -296,6 +296,17 @@ pub fn run(instance: native::Instance) -> Result<()> {
             ),
             Event::WindowEvent {
                 window_id,
+                event: WindowEvent::Focused(true),
+                ..
+            } if window_id == app.main.window.id() => {
+                let _ = app.main.web.focus();
+                let _ = app
+                    .main
+                    .web
+                    .evaluate_script("window.touchdict?.focusSearch()");
+            }
+            Event::WindowEvent {
+                window_id,
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
@@ -308,7 +319,10 @@ pub fn run(instance: native::Instance) -> Result<()> {
                 }
             }
             Event::MainEventsCleared => {
-                if app.pending_main_size.is_some_and(|(deadline, _)| std::time::Instant::now() >= deadline) {
+                if app
+                    .pending_main_size
+                    .is_some_and(|(deadline, _)| std::time::Instant::now() >= deadline)
+                {
                     app.save_main_size();
                 }
                 if app.popup_visible {
@@ -365,10 +379,17 @@ pub fn run(instance: native::Instance) -> Result<()> {
                 if window_id == app.popup.window.id() && app.popup_visible {
                     app.fit_popup_to_screen();
                 }
-                if window_id == app.main.window.id() && !app.main.window.is_maximized() && size.width >= 820 && size.height >= 560 {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(350);
+                if window_id == app.main.window.id()
+                    && !app.main.window.is_maximized()
+                    && size.width >= 820
+                    && size.height >= 560
+                {
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(350);
                     app.pending_main_size = Some((deadline, size));
-                    if !app.popup_visible { *flow = ControlFlow::WaitUntil(deadline); }
+                    if !app.popup_visible {
+                        *flow = ControlFlow::WaitUntil(deadline);
+                    }
                 }
             }
             Event::LoopDestroyed => {
@@ -389,7 +410,9 @@ fn make_view(
 ) -> Result<View> {
     let popup = scope == Scope::Popup;
     let size = match scope {
-        Scope::Main => MainWindowSize::load().map(|s| PhysicalSize::new(s.width, s.height)).unwrap_or(PhysicalSize::new(1000, 720)),
+        Scope::Main => MainWindowSize::load()
+            .map(|s| PhysicalSize::new(s.width, s.height))
+            .unwrap_or(PhysicalSize::new(1000, 720)),
         Scope::Popup => PhysicalSize::new(600, 180),
         Scope::Settings => PhysicalSize::new(640, 620),
     };
@@ -411,7 +434,10 @@ fn make_view(
         use tao::platform::windows::WindowBuilderExtWindows;
         builder = builder.with_skip_taskbar(true);
         builder = builder.with_focusable(false);
-        builder = builder.with_minimizable(false).with_maximizable(false).with_resizable(false);
+        builder = builder
+            .with_minimizable(false)
+            .with_maximizable(false)
+            .with_resizable(false);
     }
     let window = builder.build(loop_)?;
     let p = proxy.clone();
@@ -420,7 +446,9 @@ fn make_view(
         Scope::Popup => Page::Popup,
         Scope::Settings => Page::Settings,
     });
-    let data_dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("TouchDict").join("WebView2");
+    let data_dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
+        .join("TouchDict")
+        .join("WebView2");
     std::fs::create_dir_all(&data_dir)?;
     let mut web_context = wry::WebContext::new(Some(data_dir));
     let web = WebViewBuilder::new_with_web_context(&mut web_context)
@@ -509,7 +537,12 @@ fn make_tray(proxy: &EventLoopProxy<AppEvent>) -> Result<Tray> {
 impl App {
     fn save_main_size(&mut self) {
         if let Some((_, size)) = self.pending_main_size.take() {
-            if let Err(error) = (MainWindowSize { width: size.width, height: size.height }).save() {
+            if let Err(error) = (MainWindowSize {
+                width: size.width,
+                height: size.height,
+            })
+            .save()
+            {
                 crate::diagnostics::record(&format!("main window size save failed: {error}"));
             }
         }
@@ -544,6 +577,7 @@ impl App {
                         "success" => 2,
                         "error" => 4,
                         "suggestions" => 5,
+                        "no_result" => 6,
                         _ => 3,
                     };
                     let history: Vec<Value> = self.history.entries.iter().rev().map(|e| json!({"Key":e.key,"Query":e.query,"Context":e.context,"Definition":e.definition,"Count":e.count})).collect();
@@ -587,7 +621,8 @@ impl App {
             self.popup.window.inner_size().height.max(180),
         ));
         self.popup.window.set_outer_position(PhysicalPosition::new(
-            point.x.saturating_add(18), point.y.saturating_add(24),
+            point.x.saturating_add(18),
+            point.y.saturating_add(24),
         ));
         self.fit_popup_to_screen();
         self.popup.window.set_visible(true);
@@ -596,7 +631,9 @@ impl App {
         self.popup_mouse_was_down = native::mouse_down();
     }
     fn fit_popup_to_screen(&self) {
-        let Some(area) = self.popup_trigger.and_then(native::work_area) else { return };
+        let Some(area) = self.popup_trigger.and_then(native::work_area) else {
+            return;
+        };
         let window = &self.popup.window;
         let outer = window.outer_size();
         let inner = window.inner_size();
@@ -605,13 +642,21 @@ impl App {
         let available_w = (area.right - area.left).max(1) as u32;
         let available_h = (area.bottom - area.top).max(1) as u32;
         let width = inner.width.min(available_w.saturating_sub(border_w).max(1));
-        let height = inner.height.min(available_h.saturating_sub(border_h).max(1));
+        let height = inner
+            .height
+            .min(available_h.saturating_sub(border_h).max(1));
         if width != inner.width || height != inner.height {
             window.set_inner_size(PhysicalSize::new(width, height));
         }
         if let Ok(position) = window.outer_position() {
-            let x = position.x.clamp(area.left, (area.right - (width + border_w) as i32).max(area.left));
-            let y = position.y.clamp(area.top, (area.bottom - (height + border_h) as i32).max(area.top));
+            let x = position.x.clamp(
+                area.left,
+                (area.right - (width + border_w) as i32).max(area.left),
+            );
+            let y = position.y.clamp(
+                area.top,
+                (area.bottom - (height + border_h) as i32).max(area.top),
+            );
             if x != position.x || y != position.y {
                 window.set_outer_position(PhysicalPosition::new(x, y));
             }
@@ -688,7 +733,8 @@ impl App {
         self.speech.stop();
         self.selected_key.clear();
         s.context = selection::clean_text(&s.context);
-        if scope == Scope::Popup && self.config.auto_speak && s.text.split_whitespace().count() <= 3 {
+        if scope == Scope::Popup && self.config.auto_speak && s.text.split_whitespace().count() <= 3
+        {
             self.speech.speak(&s.text);
         }
         let view = self.view_mut(scope);
@@ -758,6 +804,13 @@ impl App {
                 selection: s.text.clone(),
                 context: s.context.clone(),
                 suggestions,
+                ..Default::default()
+            },
+            Ok(Answer::NoResult) => State {
+                kind: "no_result".into(),
+                selection: s.text.clone(),
+                context: s.context.clone(),
+                message: "无结果".into(),
                 ..Default::default()
             },
             Err(message) => State {
@@ -897,7 +950,9 @@ impl App {
                     let height = v["height"].as_u64().unwrap_or(0).min(10000) as u32;
                     if height > self.settings.window.inner_size().height {
                         let width = self.settings.window.inner_size().width;
-                        self.settings.window.set_inner_size(PhysicalSize::new(width, height));
+                        self.settings
+                            .window
+                            .set_inner_size(PhysicalSize::new(width, height));
                     }
                 }
             }
@@ -1083,7 +1138,9 @@ impl App {
     }
     fn account_action(&mut self, action: &str) {
         if action == "refresh-models" {
-            if self.models_busy || self.auth_busy { return; }
+            if self.models_busy || self.auth_busy {
+                return;
+            }
             self.models_busy = true;
             self.models_message.clear();
             self.render();

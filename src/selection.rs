@@ -53,6 +53,70 @@ pub fn clean_text(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+
+// Byte offsets come from the UIA range, so repeated words keep their own sentence.
+fn enclosing_sentence(text: &str, start: usize, end: usize) -> String {
+    let mut left = 0;
+    for (index, ch) in text.char_indices() {
+        if matches!(ch, ':' | '：') {
+            let after = index + ch.len_utf8();
+            let before = text[..index].chars().next_back();
+            let next = text[after..].chars().next();
+            // Speaker labels and introductory clauses are outside the query's
+            // smallest sentence span. Keep colons inside times and URLs.
+            if text[after..].starts_with("//")
+                || (before.is_some_and(|c| c.is_ascii_digit())
+                    && next.is_some_and(|c| c.is_ascii_digit()))
+            {
+                continue;
+            }
+            if after <= start {
+                left = after;
+            } else if index >= end {
+                return clean_text(&text[left..index]);
+            }
+            continue;
+        }
+        if !matches!(ch, '.' | '!' | '?' | '。' | '！' | '？') {
+            continue;
+        }
+        let after = index + ch.len_utf8();
+        if ch == '.' {
+            let before = &text[..index];
+            let token = before
+                .split_whitespace()
+                .next_back()
+                .unwrap_or("")
+                .trim_start_matches(|c: char| !c.is_alphabetic());
+            let lower = token.to_ascii_lowercase();
+            let next = text[after..].chars().next();
+            let abbreviation = [
+                "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "e.g", "i.e", "fig", "no",
+            ]
+            .contains(&lower.as_str())
+                || (token.chars().count() == 1 && token.chars().all(|c| c.is_ascii_uppercase()))
+                || (token.contains('.') && token.split('.').all(|s| s.len() == 1));
+            if abbreviation || next.is_some_and(|c| c.is_alphanumeric() || c == '.') {
+                continue;
+            }
+        }
+        // Include closing quotation marks and consecutive sentence punctuation.
+        let mut right = after;
+        for c in text[after..].chars() {
+            if ".!?。！？\"'”’)]）】".contains(c) {
+                right += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if right <= start {
+            left = right;
+        } else if right >= end {
+            return clean_text(&text[left..right]);
+        }
+    }
+    clean_text(&text[left..])
+}
 // Clean the lookup term without changing punctuation in its source sentence.
 pub fn clean_query(text: &str) -> String {
     let text = clean_text(text);
@@ -149,6 +213,12 @@ pub fn capture_in_process(source: &str, point: Point) -> Result<Selection> {
         }
     };
     selected.context = clean_text(&selected.context);
+    if source == "alt"
+        && let Some(start) = selected.context.find(selected.text.trim())
+    {
+        selected.context =
+            enclosing_sentence(&selected.context, start, start + selected.text.trim().len());
+    }
     selected.text = clean_query(&selected.text);
     selected.source = source.into();
     anyhow::ensure!(
@@ -227,16 +297,29 @@ fn read_uia(point: Point, hover: bool) -> Result<Selection> {
                 }
                 let paragraph = range.Clone()?;
                 let context = if paragraph.ExpandToEnclosingUnit(TextUnit_Paragraph).is_ok() {
-                    paragraph
-                        .GetText(1400)
-                        .map(|t| t.to_string())
-                        .unwrap_or_default()
+                    let prefix = paragraph.Clone()?;
+                    prefix.MoveEndpointByRange(
+                        TextPatternRangeEndpoint_End,
+                        &range,
+                        TextPatternRangeEndpoint_Start,
+                    )?;
+                    let start = prefix.GetText(-1)?.to_string().len();
+                    let selected_len = range.GetText(-1)?.to_string().len();
+                    let full = paragraph.GetText(-1)?.to_string();
+                    if start + selected_len <= full.len()
+                        && full.is_char_boundary(start)
+                        && full.is_char_boundary(start + selected_len)
+                    {
+                        enclosing_sentence(&full, start, start + selected_len)
+                    } else {
+                        String::new()
+                    }
                 } else {
                     String::new()
                 };
                 return Ok(Selection {
                     text: clean_text(&text),
-                    context: clean_text(&context).chars().take(1200).collect(),
+                    context,
                     bounds,
                     ..Default::default()
                 });

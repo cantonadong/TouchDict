@@ -1,5 +1,9 @@
 use std::{
-    sync::{Arc, atomic::{AtomicU64, Ordering}, mpsc::{self, Sender}},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Sender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -22,22 +26,50 @@ fn mci(command: &str) -> bool {
 }
 fn online(text: &str, id: u64, current: &AtomicU64) -> bool {
     let result = (|| -> anyhow::Result<bool> {
-        let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(8)).build()?;
-        let bytes = client.get("https://translate.google.com/translate_tts")
-            .query(&[("ie", "UTF-8"), ("client", "tw-ob"), ("tl", "en-US"), ("q", text)])
-            .header("User-Agent", "Mozilla/5.0").send()?.error_for_status()?.bytes()?;
-        if current.load(Ordering::Relaxed) != id || bytes.is_empty() || bytes.len() > 4 * 1024 * 1024 { return Ok(false); }
-        let path = std::env::temp_dir().join(format!("touchdict-speech-{}-{id}.mp3", std::process::id()));
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()?;
+        let bytes = client
+            .get("https://translate.google.com/translate_tts")
+            .query(&[
+                ("ie", "UTF-8"),
+                ("client", "tw-ob"),
+                ("tl", "en-US"),
+                ("q", text),
+            ])
+            .header("User-Agent", "Mozilla/5.0")
+            .send()?
+            .error_for_status()?
+            .bytes()?;
+        if current.load(Ordering::Relaxed) != id
+            || bytes.is_empty()
+            || bytes.len() > 4 * 1024 * 1024
+        {
+            return Ok(false);
+        }
+        let path =
+            std::env::temp_dir().join(format!("touchdict-speech-{}-{id}.mp3", std::process::id()));
         std::fs::write(&path, bytes)?;
         mci("close touchdictspeech");
-        let played = mci(&format!("open \"{}\" type mpegvideo alias touchdictspeech", path.display())) && mci("play touchdictspeech");
+        let played = mci(&format!(
+            "open \"{}\" type mpegvideo alias touchdictspeech",
+            path.display()
+        )) && mci("play touchdictspeech");
         if played {
             loop {
-                if current.load(Ordering::Relaxed) != id { break; }
+                if current.load(Ordering::Relaxed) != id {
+                    break;
+                }
                 let mut status = [0u16; 32];
-                let command: Vec<u16> = "status touchdictspeech mode".encode_utf16().chain(Some(0)).collect();
-                let ok = unsafe { mciSendStringW(command.as_ptr(), status.as_mut_ptr(), 32, 0) == 0 };
-                if !ok || !String::from_utf16_lossy(&status).starts_with("playing") { break; }
+                let command: Vec<u16> = "status touchdictspeech mode"
+                    .encode_utf16()
+                    .chain(Some(0))
+                    .collect();
+                let ok =
+                    unsafe { mciSendStringW(command.as_ptr(), status.as_mut_ptr(), 32, 0) == 0 };
+                if !ok || !String::from_utf16_lossy(&status).starts_with("playing") {
+                    break;
+                }
                 thread::sleep(Duration::from_millis(20));
             }
         }
@@ -80,18 +112,26 @@ impl Speech {
             }
             let mut started = Instant::now();
             for (text, id, again) in rx {
-                if current.load(Ordering::Relaxed) != id { continue; }
+                if current.load(Ordering::Relaxed) != id {
+                    continue;
+                }
                 if text.is_empty() {
                     mci("close touchdictspeech");
-                    if let Ok(ref voice) = voice { let _ = voice.Speak(w!(""), 3, None); }
+                    if let Ok(ref voice) = voice {
+                        let _ = voice.Speak(w!(""), 3, None);
+                    }
                     continue;
                 }
                 if again {
-                    while started.elapsed() < Duration::from_millis(1500) && current.load(Ordering::Relaxed) == id {
+                    while started.elapsed() < Duration::from_millis(1500)
+                        && current.load(Ordering::Relaxed) == id
+                    {
                         thread::sleep(Duration::from_millis(20));
                     }
                 }
-                if current.load(Ordering::Relaxed) != id { continue; }
+                if current.load(Ordering::Relaxed) != id {
+                    continue;
+                }
                 started = Instant::now();
                 if !online(&text, id, &current) && current.load(Ordering::Relaxed) == id {
                     if let Ok(ref voice) = voice {
@@ -99,27 +139,46 @@ impl Speech {
                         if voice.Speak(PCWSTR(wide.as_ptr()), 3, None).is_ok() {
                             while current.load(Ordering::Relaxed) == id {
                                 let mut status = SPVOICESTATUS::default();
-                                if voice.GetStatus(&mut status, std::ptr::null_mut()).is_err() || status.dwRunningState == SPRS_DONE.0 as u32 { break; }
+                                if voice.GetStatus(&mut status, std::ptr::null_mut()).is_err()
+                                    || status.dwRunningState == SPRS_DONE.0 as u32
+                                {
+                                    break;
+                                }
                                 thread::sleep(Duration::from_millis(20));
                             }
-                            if current.load(Ordering::Relaxed) != id { let _ = voice.Speak(w!(""), 3, None); }
+                            if current.load(Ordering::Relaxed) != id {
+                                let _ = voice.Speak(w!(""), 3, None);
+                            }
                         }
-                    } else { crate::diagnostics::record("speech: online unavailable and SAPI initialization failed"); }
+                    } else {
+                        crate::diagnostics::record(
+                            "speech: online unavailable and SAPI initialization failed",
+                        );
+                    }
                 }
             }
             drop(voice);
-            if initialized { CoUninitialize(); }
+            if initialized {
+                CoUninitialize();
+            }
         });
-        Self { sender: tx, generation }
+        Self {
+            sender: tx,
+            generation,
+        }
     }
     pub fn speak(&self, text: &str) {
         let id = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         mci("stop touchdictspeech");
-        let _ = self.sender.send((text.chars().take(2000).collect(), id, false));
+        let _ = self
+            .sender
+            .send((text.chars().take(2000).collect(), id, false));
     }
     pub fn speak_again(&self, text: &str) {
         let id = self.generation.load(Ordering::Relaxed);
-        let _ = self.sender.send((text.chars().take(2000).collect(), id, true));
+        let _ = self
+            .sender
+            .send((text.chars().take(2000).collect(), id, true));
     }
     pub fn stop(&self) {
         let id = self.generation.fetch_add(1, Ordering::Relaxed) + 1;

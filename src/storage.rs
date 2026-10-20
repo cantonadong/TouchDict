@@ -40,11 +40,15 @@ pub struct MainWindowSize {
 }
 impl MainWindowSize {
     pub fn load() -> Option<Self> {
-        let value: Self = serde_json::from_slice(&fs::read(config_dir().join("main-window.json")).ok()?).ok()?;
+        let value: Self =
+            serde_json::from_slice(&fs::read(config_dir().join("main-window.json")).ok()?).ok()?;
         (value.width >= 820 && value.height >= 560).then_some(value)
     }
     pub fn save(&self) -> Result<()> {
-        atomic_write(&config_dir().join("main-window.json"), &serde_json::to_vec(self)?)
+        atomic_write(
+            &config_dir().join("main-window.json"),
+            &serde_json::to_vec(self)?,
+        )
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -130,7 +134,7 @@ impl History {
             .iter()
             .rev()
             .find(|e| {
-                e.prompt_version == 7
+                e.prompt_version == 11
                     && e.query.eq_ignore_ascii_case(&s.text)
                     && e.context == s.context
             })
@@ -167,7 +171,7 @@ impl History {
             context: s.context.clone(),
             definition: d,
             count,
-            prompt_version: 7,
+            prompt_version: 11,
         });
         if self.entries.len() > 500 {
             self.entries.drain(..self.entries.len() - 500);
