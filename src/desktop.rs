@@ -627,6 +627,28 @@ impl App {
         self.fit_popup_to_screen();
         self.popup.window.set_visible(true);
         self.popup.window.set_always_on_top(true);
+        use tao::platform::windows::WindowExtWindows;
+        use windows::Win32::{
+            Foundation::HWND,
+            UI::WindowsAndMessaging::{
+                HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+                SetWindowPos,
+            },
+        };
+        // Raise the popup on every lookup, even if Tao already considers it topmost.
+        if let Err(error) = unsafe {
+            SetWindowPos(
+                HWND(self.popup.window.hwnd() as _),
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            )
+        } {
+            crate::diagnostics::record(&format!("Could not raise lookup popup: {error}"));
+        }
         self.popup_visible = true;
         self.popup_mouse_was_down = native::mouse_down();
     }
@@ -721,8 +743,16 @@ impl App {
         let source = source.to_string();
         let point = native::cursor();
         thread::spawn(move || {
+            let started = std::time::Instant::now();
             let result = selection::capture(&source, point).map_err(|e| e.to_string());
+            let ok = result.is_ok();
             let _ = p.send_event(AppEvent::Captured(id, point, result));
+            if source == "alt" {
+                crate::diagnostics::record(&format!(
+                    "Alt capture: {} ms, success={ok}",
+                    started.elapsed().as_millis()
+                ));
+            }
         });
     }
     fn lookup(&mut self, scope: Scope, mut s: Selection, bypass: bool, mirror: bool) {
@@ -757,7 +787,6 @@ impl App {
         } else {
             None
         };
-        self.render();
         if !bypass {
             if let Some(d) = self.history.cached(&s) {
                 self.finish_query(scope, s, mirror_request, Ok(Answer::Definition(d)));
@@ -768,9 +797,19 @@ impl App {
         let c = self.config.clone();
         let p = self.proxy.clone();
         thread::spawn(move || {
+            let started = std::time::Instant::now();
             let result = backend.lookup(&c, &s).map_err(|e| e.to_string());
+            let elapsed = started.elapsed().as_millis();
+            let alt = s.source == "alt";
+            let ok = result.is_ok();
             let _ = p.send_event(AppEvent::Query(scope, id, s, mirror_request, result));
+            if alt {
+                crate::diagnostics::record(&format!(
+                    "Alt online lookup: {elapsed} ms, success={ok}"
+                ));
+            }
         });
+        self.render();
     }
     fn finish_query(
         &mut self,
@@ -1008,6 +1047,9 @@ impl App {
                     self.selected_key = e.key.clone();
                     self.main.input = e.query.clone();
                     self.main.input_revision += 1;
+                    if self.config.auto_speak && e.query.split_whitespace().count() <= 3 {
+                        self.speech.speak(&e.definition.term);
+                    }
                     self.main.state = State {
                         kind: "success".into(),
                         selection: e.query.clone(),

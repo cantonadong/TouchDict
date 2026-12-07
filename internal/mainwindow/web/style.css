@@ -65,7 +65,8 @@ input::placeholder { color: #98a6ba; font-size: var(--content-size); font-weight
 .primary:hover { background: #225ae5; border-color: #225ae5; color: white; }
 .workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: var(--page-gap); flex: 1; min-height: 0; padding: 0 var(--page-gap) var(--page-gap); }
 .sidebar { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 14px; border: 1px solid var(--border); border-radius: 16px; background: white; box-shadow: 0 6px 24px #6c8ab81f; }
-#history-list { flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable; outline-offset: -2px; }
+#history-list { flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable; }
+#history-list:focus-visible { outline: none; background: #f8faff; }
 .history-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; min-height: 42px; margin-bottom: 4px; padding: 10px 12px; border: 1px solid transparent; border-radius: 10px; color: #4f607b; font-size: var(--content-size); cursor: pointer; }
 .history-item .word { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .history-item { flex-direction: row; align-items: center; justify-content: flex-start; gap: 8px; }

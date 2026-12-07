@@ -2,13 +2,15 @@ use crate::{model::Selection, native::Point};
 use anyhow::{Context, Result, bail};
 use std::{
     ffi::c_void,
-    os::windows::process::CommandExt,
+    fs::OpenOptions,
+    io::{Read, Write},
+    os::windows::{io::AsRawHandle, process::CommandExt},
     process::{Command, Stdio},
-    time::{Duration, Instant},
 };
-use windows::{
-    Win32::{Foundation::POINT, System::Com::*, UI::Accessibility::*},
-    core::HSTRING,
+use windows::Win32::{
+    Foundation::{HANDLE, POINT, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::{Com::*, Threading::WaitForSingleObject},
+    UI::Accessibility::*,
 };
 
 pub fn capture(source: &str, point: Point) -> Result<Selection> {
@@ -23,23 +25,26 @@ pub fn capture(source: &str, point: Point) -> Result<Selection> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(6);
-    loop {
-        if child.try_wait()?.is_some() {
+    let status = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 6000) };
+    match status {
+        WAIT_OBJECT_0 => {
             let out = child.wait_with_output()?;
             let v: serde_json::Value =
                 serde_json::from_slice(&out.stdout).context("无法读取英文，请手动输入后查询")?;
             if let Some(error) = v["error"].as_str() {
                 bail!("{error}")
             };
-            return Ok(serde_json::from_value(v)?);
+            Ok(serde_json::from_value(v)?)
         }
-        if Instant::now() > deadline {
+        _ => {
+            let error = std::io::Error::last_os_error();
             let _ = child.kill();
             let _ = child.wait();
-            bail!("划词读取超时，请手动输入后查询")
-        };
-        std::thread::sleep(Duration::from_millis(30));
+            if status == WAIT_TIMEOUT {
+                bail!("划词读取超时，请手动输入后查询")
+            }
+            Err(error).context("无法等待取词进程")
+        }
     }
 }
 pub fn clean_text(text: &str) -> String {
@@ -176,6 +181,20 @@ pub fn clean_query(text: &str) -> String {
     value.trim().chars().take(300).collect()
 }
 pub fn capture_in_process(source: &str, point: Point) -> Result<Selection> {
+    if source == "alt" {
+        match read_mdnote(point) {
+            Ok(Some(mut selected)) => {
+                crate::diagnostics::record("MDNote Alt capture: matched word");
+                selected.source = source.into();
+                return Ok(selected);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                crate::diagnostics::record(&format!("MDNote Alt capture failed: {error}"));
+                return Err(error);
+            }
+        }
+    }
     unsafe {
         windows::Win32::System::WinRT::RoInitialize(
             windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
@@ -190,27 +209,15 @@ pub fn capture_in_process(source: &str, point: Point) -> Result<Selection> {
         }
     }
     let _com = Com;
-    // Freeze pixels before accessibility calls, so video subtitles stay stable.
-    let screenshot = if source == "alt" {
-        screenshot(point).ok()
-    } else {
-        None
-    };
     let passive = read_uia(point, source == "alt");
     let mut selected = match passive {
         Ok(s) => s,
-        Err(_) => {
-            if source == "alt" {
-                let image = screenshot.context("未读取到英文，请输入单词后查询")?;
-                ocr(point, image)?
-            } else {
-                Selection {
-                    text: crate::native::copy_selected()?,
-                    source: source.into(),
-                    ..Default::default()
-                }
-            }
-        }
+        Err(_) if source != "alt" => Selection {
+            text: crate::native::copy_selected()?,
+            source: source.into(),
+            ..Default::default()
+        },
+        Err(_) => bail!("鼠标下未读到英文，请框选文字或手动输入查询"),
     };
     selected.context = clean_text(&selected.context);
     if source == "alt"
@@ -226,6 +233,35 @@ pub fn capture_in_process(source: &str, point: Point) -> Result<Selection> {
         "请选择英文单词或短语"
     );
     Ok(selected)
+}
+
+fn read_mdnote(point: Point) -> Result<Option<Selection>> {
+    let pid = crate::native::foreground_pid();
+    let mut pipe = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!(r"\\.\pipe\MDNote.TouchDict.{pid}"))
+    {
+        Ok(pipe) => pipe,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("无法连接 MDNote 取词服务"),
+    };
+    let mut request = [0; 8];
+    request[..4].copy_from_slice(&point.x.to_le_bytes());
+    request[4..].copy_from_slice(&point.y.to_le_bytes());
+    pipe.write_all(&request)?;
+    let mut header = [0; 4];
+    pipe.read_exact(&mut header)?;
+    let len = u32::from_le_bytes(header) as usize;
+    let mut reply = [0; 8192];
+    pipe.read_exact(reply.get_mut(..len).context("MDNote 取词结果过长")?)?;
+    let mut selection: Selection = serde_json::from_slice(&reply[..len])?;
+    selection.text = clean_query(&selection.text);
+    anyhow::ensure!(
+        selection.text.chars().any(|c| c.is_ascii_alphabetic()),
+        "MDNote 鼠标下未读到英文单词"
+    );
+    Ok(Some(selection))
 }
 fn read_uia(point: Point, hover: bool) -> Result<Selection> {
     unsafe {
@@ -267,11 +303,17 @@ fn read_uia(point: Point, hover: bool) -> Result<Selection> {
                 let range = if let Some(selected) = selected {
                     selected
                 } else if hover {
-                    let range = pattern.RangeFromPoint(POINT {
+                    let Ok(range) = pattern.RangeFromPoint(POINT {
                         x: point.x,
                         y: point.y,
-                    })?;
-                    range.ExpandToEnclosingUnit(TextUnit_Word)?;
+                    }) else {
+                        element = walker.GetParentElement(&element)?;
+                        continue;
+                    };
+                    if range.ExpandToEnclosingUnit(TextUnit_Word).is_err() {
+                        element = walker.GetParentElement(&element)?;
+                        continue;
+                    }
                     range
                 } else {
                     element = walker.GetParentElement(&element)?;
@@ -368,200 +410,4 @@ fn range_bounds(range: &IUIAutomationTextRange) -> Option<[i32; 4]> {
         SafeArrayDestroy(array);
         bounds
     }
-}
-
-#[repr(C)]
-struct BitmapHeader {
-    size: u32,
-    width: i32,
-    height: i32,
-    planes: u16,
-    bits: u16,
-    compression: u32,
-    image_size: u32,
-    xppm: i32,
-    yppm: i32,
-    used: u32,
-    important: u32,
-}
-#[repr(C)]
-struct BitmapInfo {
-    header: BitmapHeader,
-    colors: [u32; 3],
-}
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn GetDC(window: isize) -> isize;
-    fn ReleaseDC(window: isize, dc: isize) -> i32;
-    fn GetSystemMetrics(index: i32) -> i32;
-}
-#[link(name = "gdi32")]
-unsafe extern "system" {
-    fn CreateCompatibleDC(dc: isize) -> isize;
-    fn CreateCompatibleBitmap(dc: isize, width: i32, height: i32) -> isize;
-    fn SelectObject(dc: isize, object: isize) -> isize;
-    fn DeleteObject(object: isize) -> i32;
-    fn DeleteDC(dc: isize) -> i32;
-    fn BitBlt(
-        dest: isize,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-        source: isize,
-        sx: i32,
-        sy: i32,
-        operation: u32,
-    ) -> i32;
-    fn GetDIBits(
-        dc: isize,
-        bitmap: isize,
-        start: u32,
-        lines: u32,
-        bits: *mut c_void,
-        info: *mut BitmapInfo,
-        usage: u32,
-    ) -> i32;
-}
-struct Image {
-    pixels: Vec<u8>,
-    width: i32,
-    height: i32,
-    left: i32,
-    top: i32,
-}
-fn screenshot(point: Point) -> Result<Image> {
-    unsafe {
-        let sx = GetSystemMetrics(76);
-        let sy = GetSystemMetrics(77);
-        let sw = GetSystemMetrics(78);
-        let sh = GetSystemMetrics(79);
-        let width = 1000.min(sw);
-        let height = 260.min(sh);
-        anyhow::ensure!(width > 0 && height > 0, "屏幕区域不可用");
-        let left = (point.x - width / 2).clamp(sx, sx + sw - width);
-        let top = (point.y - height / 2).clamp(sy, sy + sh - height);
-        let screen = GetDC(0);
-        let dc = CreateCompatibleDC(screen);
-        let bitmap = CreateCompatibleBitmap(screen, width, height);
-        if dc == 0 || bitmap == 0 {
-            if dc != 0 {
-                DeleteDC(dc);
-            }
-            if bitmap != 0 {
-                DeleteObject(bitmap);
-            }
-            ReleaseDC(0, screen);
-            bail!("无法读取屏幕")
-        };
-        let old = SelectObject(dc, bitmap);
-        let copied = BitBlt(dc, 0, 0, width, height, screen, left, top, 0x00cc0020) != 0;
-        SelectObject(dc, old);
-        let mut pixels = vec![0; (width * height * 4) as usize];
-        let mut info = BitmapInfo {
-            header: BitmapHeader {
-                size: 40,
-                width,
-                height: -height,
-                planes: 1,
-                bits: 32,
-                compression: 0,
-                image_size: 0,
-                xppm: 0,
-                yppm: 0,
-                used: 0,
-                important: 0,
-            },
-            colors: [0; 3],
-        };
-        let lines = if copied {
-            GetDIBits(
-                dc,
-                bitmap,
-                0,
-                height as u32,
-                pixels.as_mut_ptr().cast(),
-                &mut info,
-                0,
-            )
-        } else {
-            0
-        };
-        DeleteObject(bitmap);
-        DeleteDC(dc);
-        ReleaseDC(0, screen);
-        anyhow::ensure!(lines == height, "读取屏幕失败");
-        for pixel in pixels.chunks_exact_mut(4) {
-            pixel[3] = 255
-        }
-        Ok(Image {
-            pixels,
-            width,
-            height,
-            left,
-            top,
-        })
-    }
-}
-fn ocr(point: Point, image: Image) -> Result<Selection> {
-    use windows::{
-        Globalization::Language,
-        Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
-        Media::Ocr::OcrEngine,
-        Storage::Streams::DataWriter,
-    };
-    let writer = DataWriter::new()?;
-    writer.WriteBytes(&image.pixels)?;
-    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
-        &writer.DetachBuffer()?,
-        BitmapPixelFormat::Bgra8,
-        image.width,
-        image.height,
-    )?;
-    let engine =
-        OcrEngine::TryCreateFromLanguage(&Language::CreateLanguage(&HSTRING::from("en-US"))?)
-            .context("Windows 英文 OCR 语言包不可用")?;
-    let result = engine.RecognizeAsync(&bitmap)?.get()?;
-    let x = (point.x - image.left) as f32;
-    let y = (point.y - image.top) as f32;
-    let mut chosen = None;
-    let mut distance = f32::MAX;
-    for line in result.Lines()? {
-        for word in line.Words()? {
-            let rect = word.BoundingRect()?;
-            let dx = if x < rect.X {
-                rect.X - x
-            } else if x > rect.X + rect.Width {
-                x - rect.X - rect.Width
-            } else {
-                0.0
-            };
-            let dy = if y < rect.Y {
-                rect.Y - y
-            } else if y > rect.Y + rect.Height {
-                y - rect.Y - rect.Height
-            } else {
-                0.0
-            };
-            let d = dx * dx + dy * dy;
-            if d < distance && dx <= 12.0 && dy <= 8.0 {
-                let text = clean_query(&word.Text()?.to_string());
-                if text.chars().any(|c| c.is_ascii_alphabetic()) {
-                    distance = d;
-                    chosen = Some(Selection {
-                        text,
-                        context: line.Text()?.to_string(),
-                        bounds: Some([
-                            image.left + rect.X as i32,
-                            image.top + rect.Y as i32,
-                            image.left + (rect.X + rect.Width) as i32,
-                            image.top + (rect.Y + rect.Height) as i32,
-                        ]),
-                        ..Default::default()
-                    });
-                }
-            }
-        }
-    }
-    chosen.context("鼠标下未读到英文，请手动输入查询")
 }

@@ -273,10 +273,13 @@ pub fn mouse_down() -> bool {
     unsafe { [1, 2, 4].iter().any(|key| GetAsyncKeyState(*key) < 0) }
 }
 pub fn external_foreground() -> bool {
+    foreground_pid() != std::process::id()
+}
+pub fn foreground_pid() -> u32 {
     unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
-        pid != std::process::id()
+        pid
     }
 }
 pub fn copy_selected() -> Result<String> {
