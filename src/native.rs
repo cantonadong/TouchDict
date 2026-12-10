@@ -126,6 +126,25 @@ unsafe extern "system" {
     fn GetWindowThreadProcessId(window: isize, pid: *mut u32) -> u32;
     fn MessageBoxW(window: isize, text: *const u16, title: *const u16, flags: u32) -> i32;
     fn GetClipboardSequenceNumber() -> u32;
+    fn GetCursorInfo(info: *mut CursorInfo) -> i32;
+    fn LoadCursorW(instance: isize, name: usize) -> isize;
+    fn GetDoubleClickTime() -> u32;
+    fn WindowFromPoint(point: Point) -> isize;
+}
+#[repr(C)]
+struct CursorInfo {
+    size: u32,
+    flags: u32,
+    cursor: isize,
+    point: Point,
+}
+#[repr(C)]
+struct MouseLL {
+    point: Point,
+    data: u32,
+    flags: u32,
+    time: u32,
+    extra: usize,
 }
 #[link(name = "shell32")]
 unsafe extern "system" {
@@ -324,7 +343,94 @@ const REPLAY: usize = 0x54444354;
 pub static LISTENING: AtomicBool = AtomicBool::new(true);
 pub static ALT_ENABLED: AtomicBool = AtomicBool::new(true);
 pub static HOTKEY_ENABLED: AtomicBool = AtomicBool::new(true);
+pub static SPEAK_HOTKEY_ENABLED: AtomicBool = AtomicBool::new(true);
+pub static BUBBLE_ENABLED: AtomicBool = AtomicBool::new(true);
+pub static BUBBLE_VISIBLE: AtomicBool = AtomicBool::new(false);
 static TRIGGER: OnceLock<Box<dyn Fn(&str) + Send + Sync>> = OnceLock::new();
+pub enum MouseSignal {
+    /// A button went down somewhere while the speak button is visible.
+    Down(Point),
+    /// A text selection likely just finished at this point; `ibeam` means the
+    /// gesture started on a text cursor, otherwise the selection must be confirmed.
+    Selected(Point, bool),
+    /// Scrolling or typing: the selection may have moved.
+    Dismiss,
+}
+static MOUSE: OnceLock<Box<dyn Fn(MouseSignal) + Send + Sync>> = OnceLock::new();
+fn signal(value: MouseSignal) {
+    if let Some(send) = MOUSE.get() {
+        send(value)
+    }
+}
+/// True when the window under the point belongs to this process.
+pub fn own_window_at(point: Point) -> bool {
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(WindowFromPoint(point), &mut pid);
+        pid == std::process::id()
+    }
+}
+fn cursor_is_ibeam() -> bool {
+    unsafe {
+        let mut info = CursorInfo {
+            size: std::mem::size_of::<CursorInfo>() as u32,
+            flags: 0,
+            cursor: 0,
+            point: Point::default(),
+        };
+        GetCursorInfo(&mut info) != 0 && info.cursor != 0 && info.cursor == LoadCursorW(0, 32513)
+    }
+}
+struct DragState {
+    down: Point,
+    ibeam: bool,
+    last_up: Point,
+    last_up_time: u32,
+}
+thread_local! {static DRAG:std::cell::RefCell<DragState>=std::cell::RefCell::new(DragState{down:Point::default(),ibeam:false,last_up:Point::default(),last_up_time:0});}
+unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
+    if code >= 0 {
+        let m = unsafe { &*(lp as *const MouseLL) };
+        let visible = BUBBLE_VISIBLE.load(Ordering::Relaxed);
+        match wp {
+            0x201 => {
+                let ibeam = cursor_is_ibeam();
+                DRAG.with(|d| {
+                    let mut d = d.borrow_mut();
+                    d.down = m.point;
+                    d.ibeam = ibeam;
+                });
+                if visible {
+                    signal(MouseSignal::Down(m.point))
+                }
+            }
+            0x202 => {
+                let gesture = DRAG.with(|d| {
+                    let mut d = d.borrow_mut();
+                    let near = |a: Point, b: Point, r: i32| {
+                        (a.x - b.x).abs() <= r && (a.y - b.y).abs() <= r
+                    };
+                    let dragged = !near(d.down, m.point, 5);
+                    let double = m.time.wrapping_sub(d.last_up_time)
+                        <= unsafe { GetDoubleClickTime() }
+                        && near(d.last_up, m.point, 4);
+                    d.last_up = m.point;
+                    d.last_up_time = m.time;
+                    (dragged || double).then_some(d.ibeam)
+                });
+                if let Some(ibeam) = gesture
+                    && LISTENING.load(Ordering::Relaxed)
+                    && BUBBLE_ENABLED.load(Ordering::Relaxed)
+                {
+                    signal(MouseSignal::Selected(m.point, ibeam))
+                }
+            }
+            0x204 | 0x207 | 0x20a | 0x20e if visible => signal(MouseSignal::Dismiss),
+            _ => {}
+        }
+    }
+    unsafe { CallNextHookEx(0, code, wp, lp) }
+}
 static LAST: AtomicU64 = AtomicU64::new(0);
 fn emit(source: &str) {
     if !LISTENING.load(Ordering::Relaxed) || !external_foreground() {
@@ -355,6 +461,13 @@ unsafe extern "system" fn key_hook(code: i32, wp: usize, lp: isize) -> isize {
             let alt = k.vk == 0xa4 || k.vk == 0x12;
             let down = wp == 0x100 || wp == 0x104;
             let up = wp == 0x101 || wp == 0x105;
+            // Modifier presses (e.g. starting Ctrl+Alt+S) keep the speak button.
+            if down
+                && BUBBLE_VISIBLE.load(Ordering::Relaxed)
+                && !matches!(k.vk, 0x10 | 0x11 | 0x12 | 0xa0..=0xa5 | 0x5b | 0x5c)
+            {
+                signal(MouseSignal::Dismiss)
+            }
             let swallowed = ALT_STATE.with(|state| {
                 let mut s = state.borrow_mut();
                 if alt
@@ -385,11 +498,12 @@ unsafe extern "system" fn key_hook(code: i32, wp: usize, lp: isize) -> isize {
                         keybd_event(0xa4, s.scan, 0, REPLAY);
                         keybd_event(k.vk as u8, k.scan as u8, k.flags & 1, REPLAY);
                     }
-                    if k.vk == 0x44
-                        && HOTKEY_ENABLED.load(Ordering::Relaxed)
-                        && unsafe { GetAsyncKeyState(0x11) } < 0
-                    {
+                    let ctrl = unsafe { GetAsyncKeyState(0x11) } < 0;
+                    if k.vk == 0x44 && HOTKEY_ENABLED.load(Ordering::Relaxed) && ctrl {
                         emit("hotkey")
+                    } else if k.vk == 0x53 && SPEAK_HOTKEY_ENABLED.load(Ordering::Relaxed) && ctrl
+                    {
+                        emit("speak")
                     }
                     return true;
                 }
@@ -429,8 +543,12 @@ impl Drop for Hooks {
         }
     }
 }
-pub fn start_hooks(callback: impl Fn(&str) + Send + Sync + 'static) -> Result<Hooks> {
+pub fn start_hooks(
+    callback: impl Fn(&str) + Send + Sync + 'static,
+    mouse: impl Fn(MouseSignal) + Send + Sync + 'static,
+) -> Result<Hooks> {
     let _ = TRIGGER.set(Box::new(callback));
+    let _ = MOUSE.set(Box::new(mouse));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || unsafe {
         let mut msg = Message::default();
@@ -439,16 +557,35 @@ pub fn start_hooks(callback: impl Fn(&str) + Send + Sync + 'static) -> Result<Ho
             let _ = tx.send(Err("无法启动全局键盘监听".to_string()));
             return;
         };
+        let mouse = SetWindowsHookExW(14, Some(mouse_hook), 0, 0);
+        if mouse == 0 {
+            crate::diagnostics::record("mouse hook unavailable; speak button disabled");
+        }
         let hotkey = RegisterHotKey(0, 1, 0x4003, 0x44) != 0;
+        let speak = RegisterHotKey(0, 2, 0x4003, 0x53) != 0;
+        crate::diagnostics::record(&format!(
+            "hooks: mouse={} lookup_hotkey={hotkey} speak_hotkey={speak}",
+            mouse != 0
+        ));
         let _ = tx.send(Ok(GetCurrentThreadId()));
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
-            if msg.message == 0x312 && HOTKEY_ENABLED.load(Ordering::Relaxed) {
-                emit("hotkey")
+            if msg.message == 0x312 {
+                if msg.wparam == 1 && HOTKEY_ENABLED.load(Ordering::Relaxed) {
+                    emit("hotkey")
+                } else if msg.wparam == 2 && SPEAK_HOTKEY_ENABLED.load(Ordering::Relaxed) {
+                    emit("speak")
+                }
             }
         }
         UnhookWindowsHookEx(keyboard);
+        if mouse != 0 {
+            UnhookWindowsHookEx(mouse);
+        }
         if hotkey {
             UnregisterHotKey(0, 1);
+        }
+        if speak {
+            UnregisterHotKey(0, 2);
         }
     });
     let thread = rx.recv()?.map_err(|e| anyhow!(e))?;

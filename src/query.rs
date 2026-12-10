@@ -8,7 +8,7 @@ use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub struct Backend {
@@ -26,6 +26,7 @@ impl Backend {
         self.lookup_once(c, s, None)
     }
     fn lookup_once(&self, c: &Config, s: &Selection, correction: Option<&str>) -> Result<Answer> {
+        let started = Instant::now();
         let name = c
             .model
             .strip_prefix("chatgpt:")
@@ -36,13 +37,17 @@ impl Backend {
             .lock()
             .map_err(|_| anyhow::anyhow!("授权服务不可用"))?
             .token()?;
+        let auth_ms = started.elapsed().as_millis();
         let mut input = model::prompt(s);
         if let Some(reason) = correction {
             input.push_str(&format!(
                 "\n上次生成的结果未通过校验：{reason}。请重新生成完整 JSON，补齐对应结果类型的必填字段。明显拼写错误应返回 suggestions 和正确的完整查询词语，不要为错拼生成释义或例句。仅 definition 类型的词语结果需要英文例句，例句必须包含 selection 的完整原词，不得改用其变形；可调整句子主语或使用情态动词来保证语法自然。"
             ));
         }
-        let body = json!({"model":name,"instructions":model::INSTRUCTIONS,"input":[{"role":"user","content":input}],"store":false,"stream":true});
+        let mut body = json!({"model":name,"instructions":model::INSTRUCTIONS,"input":[{"role":"user","content":input}],"store":false,"stream":true});
+        if name == "gpt-5.6-luna" {
+            body["reasoning"] = json!({"effort":"low"});
+        }
         let response = self
             .http
             .post("https://api.openai.com/v1/responses")
@@ -73,7 +78,12 @@ impl Backend {
                 };
                 anyhow::anyhow!("无法连接 Codex：{reason}")
             })?;
+        let headers_ms = started.elapsed().as_millis();
         if !response.status().is_success() {
+            crate::diagnostics::record(&format!(
+                "Codex lookup: model={name}, auth_ms={auth_ms}, headers_ms={headers_ms}, status={}",
+                response.status().as_u16()
+            ));
             if response.status().as_u16() == 401 {
                 if let Ok(mut auth) = self.auth.lock() {
                     auth.invalidate();
@@ -83,6 +93,7 @@ impl Backend {
         };
         let mut reader = BufReader::new(std::io::Read::take(response, 4 * 1024 * 1024));
         let mut output = String::new();
+        let mut first_text_ms = None;
         let mut data = String::new();
         let mut line = String::new();
         loop {
@@ -109,9 +120,19 @@ impl Backend {
                 data.clear();
                 match v["type"].as_str().unwrap_or_default() {
                     "response.output_text.delta" => {
-                        output.push_str(v["delta"].as_str().unwrap_or_default())
+                        if let Some(delta) = v["delta"].as_str().filter(|delta| !delta.is_empty()) {
+                            first_text_ms.get_or_insert_with(|| started.elapsed().as_millis());
+                            output.push_str(delta);
+                        }
                     }
                     "response.completed" => {
+                        let elapsed_ms = started.elapsed().as_millis();
+                        let reasoning_tokens =
+                            &v["response"]["usage"]["output_tokens_details"]["reasoning_tokens"];
+                        crate::diagnostics::record(&format!(
+                            "Codex lookup: model={name}, correction={}, auth_ms={auth_ms}, headers_ms={headers_ms}, first_text_ms={first_text_ms:?}, elapsed_ms={elapsed_ms}, reasoning_tokens={reasoning_tokens}",
+                            correction.is_some()
+                        ));
                         anyhow::ensure!(v["response"]["status"] == "completed", "Codex 响应未完成");
                         if output.is_empty() {
                             for item in v["response"]["output"].as_array().into_iter().flatten() {

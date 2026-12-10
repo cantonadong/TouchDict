@@ -209,7 +209,29 @@ pub fn capture_in_process(source: &str, point: Point) -> Result<Selection> {
         }
     }
     let _com = Com;
-    let passive = read_uia(point, source == "alt");
+    if source == "speak" || source == "probe" {
+        // Read the whole selection, including Chinese passages, for text-to-speech.
+        // A probe only checks for a selection and must never touch the clipboard.
+        let text = match read_uia(point, false, SPEAK_LIMIT) {
+            Ok(s) => s.text,
+            Err(e) if source == "probe" => return Err(e),
+            Err(_) => crate::native::copy_selected()?,
+        };
+        let text: String = clean_text(&text)
+            .chars()
+            .take(SPEAK_LIMIT as usize)
+            .collect();
+        anyhow::ensure!(
+            text.chars().any(char::is_alphanumeric),
+            "未读取到选中的文字，请先选择要朗读的内容"
+        );
+        return Ok(Selection {
+            text,
+            source: source.into(),
+            ..Default::default()
+        });
+    }
+    let passive = read_uia(point, source == "alt", 300);
     let mut selected = match passive {
         Ok(s) => s,
         Err(_) if source != "alt" => Selection {
@@ -263,7 +285,9 @@ fn read_mdnote(point: Point) -> Result<Option<Selection>> {
     );
     Ok(Some(selection))
 }
-fn read_uia(point: Point, hover: bool) -> Result<Selection> {
+const SPEAK_LIMIT: i32 = 2000;
+fn read_uia(point: Point, hover: bool, limit: i32) -> Result<Selection> {
+    let speak = limit == SPEAK_LIMIT;
     unsafe {
         let automation: IUIAutomation =
             CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
@@ -297,7 +321,7 @@ fn read_uia(point: Point, hover: bool) -> Result<Selection> {
                     })
                     .filter(|range| {
                         range
-                            .GetText(300)
+                            .GetText(limit)
                             .is_ok_and(|text| !text.to_string().trim().is_empty())
                     });
                 let range = if let Some(selected) = selected {
@@ -319,7 +343,13 @@ fn read_uia(point: Point, hover: bool) -> Result<Selection> {
                     element = walker.GetParentElement(&element)?;
                     continue;
                 };
-                let text = range.GetText(301)?.to_string();
+                let text = range.GetText(limit + 1)?.to_string();
+                if speak {
+                    return Ok(Selection {
+                        text,
+                        ..Default::default()
+                    });
+                }
                 if !text.chars().any(|c| c.is_ascii_alphabetic()) {
                     element = walker.GetParentElement(&element)?;
                     continue;

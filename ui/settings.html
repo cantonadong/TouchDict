@@ -14,5 +14,22 @@
   <label class="toggle-row"><span>自动发音</span><input id="auto-speak" type="checkbox" role="switch" checked></label>
   <label class="toggle-row"><span>开机启动</span><input id="startup-enabled" type="checkbox" role="switch" checked></label>
  </div></section>
+ <section><h2>朗读设置</h2><div class="settings-box query-box">
+  <label class="toggle-row"><span>Ctrl + Alt + S 朗读选中内容</span><input id="speak-hotkey-enabled" type="checkbox" role="switch" checked></label>
+  <label class="toggle-row"><span>选中文字后显示朗读按钮</span><input id="speak-bubble-enabled" type="checkbox" role="switch" checked></label>
+  <label class="toggle-row"><span>离线英文发音</span><input id="local-speech-enabled" type="checkbox" role="switch" checked></label>
+  <div class="voice-row"><label for="local-voice">音色</label>
+   <select id="local-voice">
+    <option value="0">女声 1</option><option value="1">女声 2</option><option value="2">女声 3</option><option value="3">女声 4</option><option value="4">女声 5</option>
+    <option value="5">男声 1</option><option value="6">男声 2</option><option value="7">男声 3</option><option value="8">男声 4</option><option value="9">男声 5</option>
+   </select>
+   <button class="preview-voice" id="preview-voice">试听</button></div>
+  <div class="pack-row"><span class="pack-label">语音包</span>
+   <span class="pack-path" id="pack-path"></span>
+   <button id="pack-download">下载（约 155 MB）</button>
+   <button id="pack-open" class="quiet">打开文件夹</button></div>
+  <div class="pack-progress" id="pack-progress" hidden><div class="bar"><i id="pack-bar"></i></div><span id="pack-text"></span></div>
+  <p class="voice-hint" id="voice-hint"></p>
+ </div></section>
  <footer><button id="save-settings">保存</button><button id="cancel-settings">取消</button></footer></main>
 </div></dialog><!-- SCRIPT --></body></html>

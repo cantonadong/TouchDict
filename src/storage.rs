@@ -58,6 +58,12 @@ pub struct Config {
     pub hotkey_enabled: bool,
     pub alt_enabled: bool,
     pub auto_speak: bool,
+    pub speak_hotkey_enabled: bool,
+    pub speak_bubble_enabled: bool,
+    /// Read English with the bundled offline voice when it is installed.
+    pub local_speech_enabled: bool,
+    /// Offline voice style, 0-9 (0-4 female, 5-9 male).
+    pub local_voice: i32,
     pub startup_enabled: bool,
     pub term_font_size: u32,
     #[serde(rename = "resultContentFontSize")]
@@ -70,6 +76,10 @@ impl Default for Config {
             hotkey_enabled: true,
             alt_enabled: true,
             auto_speak: true,
+            speak_hotkey_enabled: true,
+            speak_bubble_enabled: true,
+            local_speech_enabled: true,
+            local_voice: 0,
             startup_enabled: true,
             term_font_size: 23,
             content_font_size: 15,
@@ -94,6 +104,7 @@ impl Config {
         }
         c.term_font_size = c.term_font_size.clamp(20, 48);
         c.content_font_size = c.content_font_size.clamp(12, 24);
+        c.local_voice = c.local_voice.clamp(0, crate::local_tts::VOICES - 1);
         Ok(c)
     }
     pub fn save(&self) -> Result<()> {

@@ -42,10 +42,19 @@ enum AppEvent {
     Open,
     Trigger(String),
     Captured(u64, native::Point, Result<Selection, String>),
+    Mouse(native::MouseSignal),
+    SpeakClicked,
+    SelectionProbed(u64, native::Point, bool),
+    SpeakCaptured(u64, native::Point, Result<Selection, String>),
     Query(Scope, u64, Selection, Option<u64>, Result<Answer, String>),
     Auth(Value, Result<(), String>, bool),
     Models(Value, Result<(), String>),
     Export(Result<(), String>),
+    SpeechStatus,
+    /// Speech request started playing (or ended without sound).
+    SpeechStarted(u64),
+    /// Voice pack download progress (false) or completion (true).
+    VoicePack(bool),
 }
 #[derive(Clone, Serialize)]
 struct State {
@@ -93,6 +102,7 @@ struct App {
     backend: Arc<Backend>,
     proxy: EventLoopProxy<AppEvent>,
     speech: Speech,
+    voice_pack: Arc<Mutex<crate::tts_download::PackStatus>>,
     auth_status: Value,
     auth_busy: bool,
     models_busy: bool,
@@ -106,6 +116,10 @@ struct App {
     popup_mouse_was_down: bool,
     popup_trigger: Option<native::Point>,
     pending_main_size: Option<(std::time::Instant, PhysicalSize<u32>)>,
+    bubble: Option<crate::bubble::Bubble>,
+    /// Speech request the clicked read-aloud button waits for before hiding.
+    bubble_speech: Option<u64>,
+    selection_probe: u64,
     _hooks: Option<native::Hooks>,
     _instance: native::Instance,
 }
@@ -138,9 +152,21 @@ pub fn run(instance: native::Instance) -> Result<()> {
     let settings = make_view(&event_loop, &proxy, Scope::Settings)?;
     let tray = make_tray(&proxy)?;
     let p = proxy.clone();
-    let hooks = native::start_hooks(move |source| {
-        let _ = p.send_event(AppEvent::Trigger(source.into()));
-    });
+    let bubble = crate::bubble::Bubble::new(move || {
+        let _ = p.send_event(AppEvent::SpeakClicked);
+    })
+    .inspect_err(|e| crate::diagnostics::record(&format!("speak button unavailable: {e}")))
+    .ok();
+    let p = proxy.clone();
+    let m = proxy.clone();
+    let hooks = native::start_hooks(
+        move |source| {
+            let _ = p.send_event(AppEvent::Trigger(source.into()));
+        },
+        move |signal| {
+            let _ = m.send_event(AppEvent::Mouse(signal));
+        },
+    );
     let hooks = match hooks {
         Ok(h) => Some(h),
         Err(e) => {
@@ -148,6 +174,17 @@ pub fn run(instance: native::Instance) -> Result<()> {
             None
         }
     };
+    let p = proxy.clone();
+    let s = proxy.clone();
+    let speech = Speech::new(
+        move || {
+            let _ = p.send_event(AppEvent::SpeechStatus);
+        },
+        move |id| {
+            let _ = s.send_event(AppEvent::SpeechStarted(id));
+        },
+    );
+    speech.configure(config.local_speech_enabled, config.local_voice);
     let mut app = App {
         main,
         popup,
@@ -157,7 +194,8 @@ pub fn run(instance: native::Instance) -> Result<()> {
         history,
         backend,
         proxy,
-        speech: Speech::new(),
+        speech,
+        voice_pack: Arc::default(),
         auth_status,
         auth_busy: false,
         models_busy: false,
@@ -171,6 +209,9 @@ pub fn run(instance: native::Instance) -> Result<()> {
         popup_mouse_was_down: false,
         popup_trigger: None,
         pending_main_size: None,
+        bubble,
+        bubble_speech: None,
+        selection_probe: 0,
         _hooks: hooks,
         _instance: instance,
     };
@@ -206,6 +247,70 @@ pub fn run(instance: native::Instance) -> Result<()> {
                             app.lookup(Scope::Popup, s, false, true)
                         }
                         Err(e) => {
+                            app.show_popup(point);
+                            app.popup.state = State {
+                                kind: "error".into(),
+                                message: e,
+                                ..Default::default()
+                            };
+                            app.render();
+                        }
+                    }
+                }
+            }
+            Event::UserEvent(AppEvent::Mouse(signal)) => app.mouse(signal),
+            Event::UserEvent(AppEvent::SpeechStatus) => app.render_settings(),
+            Event::UserEvent(AppEvent::VoicePack(finished)) => {
+                if finished && crate::local_tts::installed() {
+                    // Re-arms the offline engine so the new pack is used at once.
+                    app.speech
+                        .configure(app.config.local_speech_enabled, app.config.local_voice);
+                }
+                app.render_settings();
+            }
+            Event::UserEvent(AppEvent::SelectionProbed(id, point, found)) => {
+                if found && id == app.selection_probe && !native::mouse_down() {
+                    if let Some(bubble) = app.bubble.as_mut() {
+                        bubble.show(point);
+                    }
+                }
+            }
+            Event::UserEvent(AppEvent::SpeakClicked) => {
+                if let Some(bubble) = &app.bubble {
+                    let anchor = bubble.anchor();
+                    // Stay visible while the selection is read and synthesized;
+                    // hidden once sound starts (long sentences take a moment).
+                    bubble.hold();
+                    app.bubble_speech = None;
+                    app.speak_selection(anchor);
+                }
+            }
+            Event::UserEvent(AppEvent::SpeechStarted(id)) => {
+                if app.bubble_speech.is_some_and(|waiting| id >= waiting) {
+                    app.bubble_speech = None;
+                    if let Some(bubble) = &app.bubble {
+                        bubble.hide();
+                    }
+                }
+            }
+            Event::UserEvent(AppEvent::SpeakCaptured(id, point, result)) => {
+                crate::diagnostics::record(&format!(
+                    "speak capture: current={} chars={:?}",
+                    id == app.capture_request,
+                    result.as_ref().map(|s| s.text.chars().count())
+                ));
+                if id == app.capture_request {
+                    match result {
+                        Ok(s) => {
+                            let speech = app.speech.speak_system(&s.text);
+                            if app.bubble.as_ref().is_some_and(|b| b.held()) {
+                                app.bubble_speech = Some(speech);
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(bubble) = &app.bubble {
+                                bubble.hide();
+                            }
                             app.show_popup(point);
                             app.popup.state = State {
                                 kind: "error".into(),
@@ -527,6 +632,8 @@ fn make_tray(proxy: &EventLoopProxy<AppEvent>) -> Result<Tray> {
         .with_tooltip("TouchDict · Codex 划词词典")
         .with_icon(icon)
         .with_menu(Box::new(menu))
+        // The menu belongs to right-click only; left double-click opens the main window.
+        .with_menu_on_left_click(false)
         .build()?;
     Ok(Tray {
         _icon: tray,
@@ -569,7 +676,7 @@ impl App {
         ] {
             if view.ready {
                 let snapshot = if scope == Scope::Settings {
-                    json!({"config":self.config,"auth":self.auth_status,"authBusy":self.auth_busy,"authMessage":self.auth_message,"modelsBusy":self.models_busy,"modelsMessage":self.models_message})
+                    self.settings_snapshot()
                 } else {
                     let s = &view.state;
                     let kind = match s.kind.as_str() {
@@ -587,6 +694,18 @@ impl App {
                     .web
                     .evaluate_script(&format!("window.touchdict.applyState({snapshot})"));
             }
+        }
+    }
+    fn settings_snapshot(&self) -> Value {
+        json!({"config":self.config,"auth":self.auth_status,"authBusy":self.auth_busy,"authMessage":self.auth_message,"modelsBusy":self.models_busy,"modelsMessage":self.models_message,"localSpeech":self.speech.local_status(),"voicePack":{"path":crate::local_tts::dir(),"installed":crate::local_tts::installed(),"status":self.voice_pack.lock().unwrap().clone()}})
+    }
+    /// Refreshes only the settings window, e.g. when the offline voice loads.
+    fn render_settings(&self) {
+        if self.settings.ready {
+            let _ = self.settings.web.evaluate_script(&format!(
+                "window.touchdict.applyState({})",
+                self.settings_snapshot()
+            ));
         }
     }
     fn notice(&self, scope: Scope, message: &str) {
@@ -706,6 +825,61 @@ impl App {
         native::ALT_ENABLED.store(self.config.alt_enabled, Ordering::Relaxed);
         native::HOTKEY_ENABLED.store(self.config.hotkey_enabled, Ordering::Relaxed);
         native::LISTENING.store(!self.paused, Ordering::Relaxed);
+        native::SPEAK_HOTKEY_ENABLED.store(self.config.speak_hotkey_enabled, Ordering::Relaxed);
+        native::BUBBLE_ENABLED.store(self.config.speak_bubble_enabled, Ordering::Relaxed);
+        if self.paused || !self.config.speak_bubble_enabled {
+            if let Some(bubble) = &self.bubble {
+                bubble.hide();
+            }
+        }
+    }
+    fn mouse(&mut self, signal: native::MouseSignal) {
+        let Some(bubble) = self.bubble.as_mut() else {
+            return;
+        };
+        match signal {
+            native::MouseSignal::Down(point) => {
+                if !bubble.contains(point) {
+                    bubble.hide();
+                }
+            }
+            native::MouseSignal::Dismiss => bubble.hide(),
+            native::MouseSignal::Selected(point, ibeam) => {
+                // Selections inside TouchDict's own windows are not read aloud from here.
+                if self.paused
+                    || !self.config.speak_bubble_enabled
+                    || !native::external_foreground()
+                    || native::own_window_at(point)
+                {
+                    return;
+                }
+                self.selection_probe += 1;
+                if ibeam {
+                    bubble.show(point);
+                    return;
+                }
+                // Not started on a text cursor (custom cursors, window drags): confirm
+                // through UI Automation that something is really selected.
+                let id = self.selection_probe;
+                let p = self.proxy.clone();
+                thread::spawn(move || {
+                    let found = selection::capture("probe", point).is_ok();
+                    let _ = p.send_event(AppEvent::SelectionProbed(id, point, found));
+                });
+            }
+        }
+    }
+    fn speak_selection(&mut self, point: native::Point) {
+        if self.paused {
+            return;
+        }
+        self.capture_request += 1;
+        let id = self.capture_request;
+        let p = self.proxy.clone();
+        thread::spawn(move || {
+            let result = selection::capture("speak", point).map_err(|e| e.to_string());
+            let _ = p.send_event(AppEvent::SpeakCaptured(id, point, result));
+        });
     }
     fn refresh_tray(&self) {
         self.tray.pause.set_checked(!self.paused);
@@ -737,6 +911,13 @@ impl App {
         if self.paused {
             return;
         };
+        if source == "speak" {
+            if let Some(bubble) = &self.bubble {
+                bubble.hide();
+            }
+            self.speak_selection(native::cursor());
+            return;
+        }
         self.capture_request += 1;
         let id = self.capture_request;
         let p = self.proxy.clone();
@@ -1023,6 +1204,23 @@ impl App {
                 view.window.set_always_on_top(view.pinned);
                 self.render();
             }
+            "preview-voice" => {
+                if scope == Scope::Settings {
+                    self.speech.preview(v["voice"].as_i64().unwrap_or(0) as i32);
+                }
+            }
+            "stop-preview" => self.speech.stop(),
+            "download-voice-pack" => {
+                let p = self.proxy.clone();
+                crate::tts_download::start(self.voice_pack.clone(), move |finished| {
+                    let _ = p.send_event(AppEvent::VoicePack(finished));
+                });
+            }
+            "open-voice-pack" => {
+                let dir = crate::local_tts::dir();
+                let dir = if dir.is_dir() { dir } else { crate::storage::exe_dir() };
+                std::process::Command::new("explorer").arg(dir).spawn()?;
+            }
             "speak" => {
                 let state = &self.view(scope).state;
                 if state.kind == "success" {
@@ -1098,6 +1296,7 @@ impl App {
                 let mut c: Config = serde_json::from_value(v["config"].clone())?;
                 c.term_font_size = c.term_font_size.clamp(20, 48);
                 c.content_font_size = c.content_font_size.clamp(12, 24);
+                c.local_voice = c.local_voice.clamp(0, crate::local_tts::VOICES - 1);
                 if !c.model.is_empty() {
                     anyhow::ensure!(
                         self.auth_status["models"]
@@ -1116,6 +1315,8 @@ impl App {
                     self.popup.request += 1;
                 }
                 self.config = c;
+                self.speech
+                    .configure(self.config.local_speech_enabled, self.config.local_voice);
                 self.apply_preferences();
                 self.refresh_tray();
                 self.render();

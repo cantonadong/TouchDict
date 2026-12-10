@@ -1,7 +1,9 @@
 #![windows_subsystem = "windows"]
 mod auth;
+mod bubble;
 mod desktop;
 mod diagnostics;
+mod local_tts;
 mod model;
 mod native;
 mod pages;
@@ -9,6 +11,7 @@ mod query;
 mod selection;
 mod speech;
 mod storage;
+mod tts_download;
 
 fn main() {
     // Configure the installed runtime before any worker threads exist.
