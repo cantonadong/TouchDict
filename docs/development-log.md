@@ -1,5 +1,11 @@
 # TouchDict 开发日志
 
+## 2026-12-14 左 Alt 不再触发应用菜单
+
+- 问题：在 Slack 里按左 Alt 会打开 Slack 菜单。原因是按住 Alt 超过 0.9 秒时，钩子会把 Alt 重放给系统，Slack 等应用因此激活菜单。
+- 修复（`src/native.rs` `key_hook`）：单独按下并松开 Alt 时，无论按多久都只触发查词，不再重放。Alt 加其他键的组合（如 Alt+Tab）仍正常转发。
+- 验证：在 Slack 前台模拟按 Alt 80 ms 和 1.5 s，都只弹出 TouchDict，没有打开 Slack 菜单。
+
 ## 2026-12-10 离线英文发音（Supertonic）
 
 - 发布 1.9（tag `1.9`）：离线英文发音（Supertonic 3）、设置页可选音色并能下载语音包、选中文字后的朗读按钮、托盘菜单只在右键弹出。语音包不随 git 发布：在设置页点“下载”，或运行 `tools\fetch-tts.ps1`。
