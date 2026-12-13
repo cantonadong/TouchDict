@@ -147,7 +147,11 @@ fn load_api() -> Result<Api> {
     // The altered search path makes Windows resolve onnxruntime.dll from the
     // same folder. The DLL is never unloaded: only the model is released.
     let module = unsafe {
-        LoadLibraryExW(&HSTRING::from(path.as_os_str()), None, LOAD_WITH_ALTERED_SEARCH_PATH)
+        LoadLibraryExW(
+            &HSTRING::from(path.as_os_str()),
+            None,
+            LOAD_WITH_ALTERED_SEARCH_PATH,
+        )
     }
     .with_context(|| format!("无法加载 {}", path.display()))?;
     unsafe fn symbol<T>(module: HMODULE, name: &str) -> Result<T> {
@@ -244,7 +248,13 @@ impl LocalTts {
         config.extra = extra.as_ptr();
         let arg: *const &dyn Fn() -> bool = &cancelled;
         let audio = unsafe {
-            (self.api.generate)(self.tts, text.as_ptr(), &config, Some(progress), arg as *mut c_void)
+            (self.api.generate)(
+                self.tts,
+                text.as_ptr(),
+                &config,
+                Some(progress),
+                arg as *mut c_void,
+            )
         };
         if audio.is_null() {
             return None;
@@ -281,15 +291,22 @@ mod tests {
         assert_eq!(tts.sample_rate, 44100);
         for sid in [0, 9] {
             let begin = std::time::Instant::now();
-            let samples = tts.generate("entrepreneur", sid, &|| false).expect("generate");
+            let samples = tts
+                .generate("entrepreneur", sid, &|| false)
+                .expect("generate");
             let seconds = samples.len() as f64 / 44100.0;
-            println!("load={loaded:?} sid={sid} gen={:?} audio={seconds:.2}s", begin.elapsed());
+            println!(
+                "load={loaded:?} sid={sid} gen={:?} audio={seconds:.2}s",
+                begin.elapsed()
+            );
             assert!(seconds > 0.4 && seconds < 5.0);
         }
         // Regression: the 2026-03 model often left long silences and dropped
         // words here. A complete reading has ~600+ ms of voiced audio.
         for _ in 0..6 {
-            let samples = tts.generate("talk down on you", 4, &|| false).expect("phrase");
+            let samples = tts
+                .generate("talk down on you", 4, &|| false)
+                .expect("phrase");
             let frame = 44100 / 40;
             let voiced = samples
                 .chunks(frame)
@@ -299,7 +316,10 @@ mod tests {
             println!("talk down on you: voiced={voiced}ms");
             assert!(voiced >= 500, "phrase looks truncated: {voiced} ms voiced");
         }
-        assert!(tts.generate("Cancelled before it starts.", 0, &|| true).is_none());
+        assert!(
+            tts.generate("Cancelled before it starts.", 0, &|| true)
+                .is_none()
+        );
         assert_eq!(&wav(&[0.0; 10], 44100)[..4], b"RIFF");
     }
 }

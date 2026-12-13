@@ -239,7 +239,21 @@ pub fn capture_in_process(source: &str, point: Point) -> Result<Selection> {
             source: source.into(),
             ..Default::default()
         },
-        Err(_) => bail!("鼠标下未读到英文，请框选文字或手动输入查询"),
+        Err(error) if crate::native::select_word_in_chromium(point) => {
+            crate::diagnostics::record(&format!(
+                "Alt UIA failed ({error}); Chromium double-click fallback"
+            ));
+            Selection {
+                text: crate::native::copy_selected()
+                    .context("鼠标下未读到英文，请框选文字或手动输入查询")?,
+                source: source.into(),
+                ..Default::default()
+            }
+        }
+        Err(error) => {
+            crate::diagnostics::record(&format!("Alt UIA failed: {error}"));
+            bail!("鼠标下未读到英文，请框选文字或手动输入查询")
+        }
     };
     selected.context = clean_text(&selected.context);
     if source == "alt"

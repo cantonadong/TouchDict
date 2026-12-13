@@ -130,6 +130,8 @@ unsafe extern "system" {
     fn LoadCursorW(instance: isize, name: usize) -> isize;
     fn GetDoubleClickTime() -> u32;
     fn WindowFromPoint(point: Point) -> isize;
+    fn GetClassNameW(window: isize, name: *mut u16, max: i32) -> i32;
+    fn mouse_event(flags: u32, dx: u32, dy: u32, data: u32, extra: usize);
 }
 #[repr(C)]
 struct CursorInfo {
@@ -339,6 +341,24 @@ pub fn copy_selected() -> Result<String> {
     }
     answer.ok_or_else(|| anyhow!("未读取到选中的英文，请先选择文本或使用鼠标悬停查词"))
 }
+/// Chromium browsers without native UIA text support expose no TextPattern,
+/// so hover lookup selects the word under an I-beam pointer by double-click.
+pub fn select_word_in_chromium(point: Point) -> bool {
+    unsafe {
+        let mut name = [0u16; 64];
+        let len = GetClassNameW(WindowFromPoint(point), name.as_mut_ptr(), 64).max(0) as usize;
+        let class = String::from_utf16_lossy(&name[..len]);
+        if !class.starts_with("Chrome_") || !cursor_is_ibeam() {
+            return false;
+        }
+        for _ in 0..2 {
+            mouse_event(0x0002, 0, 0, 0, REPLAY);
+            mouse_event(0x0004, 0, 0, 0, REPLAY);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    true
+}
 const REPLAY: usize = 0x54444354;
 pub static LISTENING: AtomicBool = AtomicBool::new(true);
 pub static ALT_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -389,7 +409,7 @@ struct DragState {
 }
 thread_local! {static DRAG:std::cell::RefCell<DragState>=std::cell::RefCell::new(DragState{down:Point::default(),ibeam:false,last_up:Point::default(),last_up_time:0});}
 unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
-    if code >= 0 {
+    if code >= 0 && unsafe { &*(lp as *const MouseLL) }.extra != REPLAY {
         let m = unsafe { &*(lp as *const MouseLL) };
         let visible = BUBBLE_VISIBLE.load(Ordering::Relaxed);
         match wp {
@@ -501,8 +521,7 @@ unsafe extern "system" fn key_hook(code: i32, wp: usize, lp: isize) -> isize {
                     let ctrl = unsafe { GetAsyncKeyState(0x11) } < 0;
                     if k.vk == 0x44 && HOTKEY_ENABLED.load(Ordering::Relaxed) && ctrl {
                         emit("hotkey")
-                    } else if k.vk == 0x53 && SPEAK_HOTKEY_ENABLED.load(Ordering::Relaxed) && ctrl
-                    {
+                    } else if k.vk == 0x53 && SPEAK_HOTKEY_ENABLED.load(Ordering::Relaxed) && ctrl {
                         emit("speak")
                     }
                     return true;

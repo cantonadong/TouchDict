@@ -6,11 +6,16 @@ pub struct Definition {
     pub kind: String,
     pub term: String,
     pub part_of_speech: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub phonetic: String,
     pub meaning_zh: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub learning_zh: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub example_zh_match: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub example_en: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub example_zh: String,
 }
 

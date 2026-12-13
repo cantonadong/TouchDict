@@ -99,6 +99,7 @@ struct App {
     tray: Tray,
     config: Config,
     history: History,
+    history_dirty: bool,
     backend: Arc<Backend>,
     proxy: EventLoopProxy<AppEvent>,
     speech: Speech,
@@ -192,6 +193,7 @@ pub fn run(instance: native::Instance) -> Result<()> {
         tray,
         config,
         history,
+        history_dirty: true,
         backend,
         proxy,
         speech,
@@ -223,7 +225,7 @@ pub fn run(instance: native::Instance) -> Result<()> {
         app.main.window.set_focus();
     }
     event_loop.run(move |event, _, flow| {
-        *flow = if app.popup_visible {
+        *flow = if app.popup_visible && !app.popup.pinned {
             ControlFlow::WaitUntil(std::time::Instant::now() + std::time::Duration::from_millis(30))
         } else if let Some((deadline, _)) = app.pending_main_size {
             ControlFlow::WaitUntil(deadline)
@@ -430,11 +432,11 @@ pub fn run(instance: native::Instance) -> Result<()> {
                 {
                     app.save_main_size();
                 }
-                if app.popup_visible {
+                if app.popup_visible && !app.popup.pinned {
                     let down = native::mouse_down();
                     let clicked = down && !app.popup_mouse_was_down;
                     app.popup_mouse_was_down = down;
-                    if clicked && !app.popup.pinned {
+                    if clicked {
                         if let Ok(position) = app.popup.window.outer_position() {
                             let size = app.popup.window.outer_size();
                             let point = native::cursor();
@@ -668,14 +670,14 @@ impl App {
             Scope::Settings => &mut self.settings,
         }
     }
-    fn render(&self) {
+    fn render(&mut self) {
         for (scope, view) in [
             (Scope::Main, &self.main),
             (Scope::Popup, &self.popup),
             (Scope::Settings, &self.settings),
         ] {
             if view.ready {
-                let snapshot = if scope == Scope::Settings {
+                let mut snapshot = if scope == Scope::Settings {
                     self.settings_snapshot()
                 } else {
                     let s = &view.state;
@@ -687,12 +689,23 @@ impl App {
                         "no_result" => 6,
                         _ => 3,
                     };
-                    let history: Vec<Value> = self.history.entries.iter().rev().map(|e| json!({"Key":e.key,"Query":e.query,"Context":e.context,"Definition":e.definition,"Count":e.count})).collect();
-                    json!({"state":{"Kind":kind,"Selection":s.selection,"Context":selection::clean_text(&s.context),"Definition":s.definition,"Message":s.message,"CanRetry":true,"Suggestions":s.suggestions},"history":history,"input":view.input,"inputRevision":view.input_revision,"currentQuery":s.selection,"selectedKey":self.selected_key,"termSize":self.config.term_font_size,"contentSize":self.config.content_font_size,"pinned":view.pinned})
+                    json!({"state":{"Kind":kind,"Selection":s.selection,"Context":selection::clean_text(&s.context),"Definition":s.definition,"Message":s.message,"CanRetry":true,"Suggestions":s.suggestions},"input":view.input,"inputRevision":view.input_revision,"currentQuery":s.selection,"selectedKey":self.selected_key,"termSize":self.config.term_font_size,"contentSize":self.config.content_font_size,"pinned":view.pinned})
                 };
-                let _ = view
+                let send_history = scope == Scope::Main && self.history_dirty;
+                if send_history {
+                    snapshot["history"] = Value::Array(self.history.entries.iter().rev().map(|e| {
+                        json!({"Key":e.key,"Query":e.query,"Definition":{
+                            "term":e.definition.term,"partOfSpeech":e.definition.part_of_speech,
+                            "meaningZh":e.definition.meaning_zh
+                        }})
+                    }).collect());
+                }
+                let sent = view
                     .web
                     .evaluate_script(&format!("window.touchdict.applyState({snapshot})"));
+                if send_history && sent.is_ok() {
+                    self.history_dirty = false;
+                }
             }
         }
     }
@@ -750,8 +763,7 @@ impl App {
         use windows::Win32::{
             Foundation::HWND,
             UI::WindowsAndMessaging::{
-                HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-                SetWindowPos,
+                HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
             },
         };
         // Raise the popup on every lookup, even if Tao already considers it topmost.
@@ -1001,6 +1013,7 @@ impl App {
     ) {
         let state = match result {
             Ok(Answer::Definition(d)) => {
+                self.history_dirty = true;
                 if let Err(e) = self.history.store(&s, d.clone()) {
                     self.notice(scope, &format!("结果已返回，但历史保存失败：{e}"));
                 }
@@ -1097,6 +1110,9 @@ impl App {
         match action {
             "ready" => {
                 crate::diagnostics::record(&format!("{scope:?} frontend ready"));
+                if scope == Scope::Main {
+                    self.history_dirty = true;
+                }
                 self.view_mut(scope).ready = true;
                 self.render();
             }
@@ -1218,7 +1234,11 @@ impl App {
             }
             "open-voice-pack" => {
                 let dir = crate::local_tts::dir();
-                let dir = if dir.is_dir() { dir } else { crate::storage::exe_dir() };
+                let dir = if dir.is_dir() {
+                    dir
+                } else {
+                    crate::storage::exe_dir()
+                };
                 std::process::Command::new("explorer").arg(dir).spawn()?;
             }
             "speak" => {
@@ -1259,14 +1279,19 @@ impl App {
                 }
             }
             "history-delete" => {
-                let backup = self.history.entries.clone();
-                self.history
-                    .entries
-                    .retain(|e| Some(e.key.as_str()) != v["key"].as_str());
+                let entries = &mut self.history.entries;
+                let Some(index) = entries
+                    .iter()
+                    .position(|e| Some(e.key.as_str()) == v["key"].as_str())
+                else {
+                    return Ok(());
+                };
+                let removed = entries.remove(index);
                 if let Err(e) = self.history.save() {
-                    self.history.entries = backup;
+                    self.history.entries.insert(index, removed);
                     return Err(e);
                 }
+                self.history_dirty = true;
                 self.selected_key.clear();
                 self.render();
             }
@@ -1280,6 +1305,7 @@ impl App {
                     self.history.entries = backup;
                     return Err(e);
                 }
+                self.history_dirty = true;
                 self.selected_key.clear();
                 self.render();
                 self.notice(scope, "查词记录已清空");

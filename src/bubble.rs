@@ -325,4 +325,3 @@ unsafe fn paint(hwnd: HWND) {
         ReleaseDC(None, screen);
     }
 }
-

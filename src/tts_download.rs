@@ -28,7 +28,10 @@ const ARCHIVES: [Archive; 2] = [
         files: &[
             ("lib/sherpa-onnx-c-api.dll", "sherpa-onnx-c-api.dll"),
             ("lib/onnxruntime.dll", "onnxruntime.dll"),
-            ("lib/onnxruntime_providers_shared.dll", "onnxruntime_providers_shared.dll"),
+            (
+                "lib/onnxruntime_providers_shared.dll",
+                "onnxruntime_providers_shared.dll",
+            ),
         ],
     },
     Archive {
@@ -36,9 +39,18 @@ const ARCHIVES: [Archive; 2] = [
         bytes: 128_765_000,
         // Destinations must use local_tts::MODEL_FOLDER.
         files: &[
-            ("duration_predictor.int8.onnx", "supertonic3/duration_predictor.int8.onnx"),
-            ("text_encoder.int8.onnx", "supertonic3/text_encoder.int8.onnx"),
-            ("vector_estimator.int8.onnx", "supertonic3/vector_estimator.int8.onnx"),
+            (
+                "duration_predictor.int8.onnx",
+                "supertonic3/duration_predictor.int8.onnx",
+            ),
+            (
+                "text_encoder.int8.onnx",
+                "supertonic3/text_encoder.int8.onnx",
+            ),
+            (
+                "vector_estimator.int8.onnx",
+                "supertonic3/vector_estimator.int8.onnx",
+            ),
             ("vocoder.int8.onnx", "supertonic3/vocoder.int8.onnx"),
             ("tts.json", "supertonic3/tts.json"),
             ("unicode_indexer.bin", "supertonic3/unicode_indexer.bin"),
@@ -144,8 +156,7 @@ fn install(report: &dyn Fn(&dyn Fn(&mut PackStatus))) -> Result<()> {
         fs::remove_dir_all(&target)
             .with_context(|| format!("无法替换旧的 {}，请先退出占用它的程序", target.display()))?;
     }
-    fs::rename(&partial, &target)
-        .with_context(|| format!("无法写入 {}", target.display()))?;
+    fs::rename(&partial, &target).with_context(|| format!("无法写入 {}", target.display()))?;
     if !local_tts::installed() {
         bail!("语音包不完整，请重试");
     }
@@ -201,7 +212,12 @@ mod tests {
     #[test]
     fn model_files_go_to_model_folder() {
         let prefix = format!("{}/", local_tts::MODEL_FOLDER);
-        assert!(ARCHIVES[1].files.iter().all(|(_, dest)| dest.starts_with(&prefix)));
+        assert!(
+            ARCHIVES[1]
+                .files
+                .iter()
+                .all(|(_, dest)| dest.starts_with(&prefix))
+        );
     }
     /// Downloads ~155 MB into `tts` beside the test binary; run with `--ignored`.
     #[test]
@@ -216,7 +232,11 @@ mod tests {
         };
         let begin = Instant::now();
         install(&report).expect("install");
-        println!("installed in {:?}, last progress {} bytes", begin.elapsed(), seen.into_inner());
+        println!(
+            "installed in {:?}, last progress {} bytes",
+            begin.elapsed(),
+            seen.into_inner()
+        );
         assert!(local_tts::installed());
         assert!(!local_tts::dir().with_extension("partial").exists());
         let tts = local_tts::LocalTts::load().expect("load");
@@ -243,7 +263,10 @@ fn extract(file: &Path, dir: &Path, archive: &Archive) -> Result<()> {
         }
     }
     if found != archive.files.len() {
-        bail!("压缩包内容与预期不符（找到 {found}/{} 个文件）", archive.files.len());
+        bail!(
+            "压缩包内容与预期不符（找到 {found}/{} 个文件）",
+            archive.files.len()
+        );
     }
     Ok(())
 }

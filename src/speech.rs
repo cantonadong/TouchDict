@@ -263,11 +263,16 @@ impl Speech {
         let local_enabled = Arc::new(AtomicBool::new(true));
         let local_voice = Arc::new(AtomicI32::new(0));
         let status = Arc::new(Mutex::new(LocalStatus {
-            state: if local_tts::installed() { "idle" } else { "missing" },
+            state: if local_tts::installed() {
+                "idle"
+            } else {
+                "missing"
+            },
             ..Default::default()
         }));
         let current = generation.clone();
-        let (enabled, voice_id, shared) = (local_enabled.clone(), local_voice.clone(), status.clone());
+        let (enabled, voice_id, shared) =
+            (local_enabled.clone(), local_voice.clone(), status.clone());
         thread::spawn(move || unsafe {
             let set = |state: &'static str, message: String, previewing: bool| {
                 let next = LocalStatus {
@@ -326,7 +331,11 @@ impl Speech {
                         // Settings changed: allow another load attempt.
                         local_failed = false;
                         if local.is_none() {
-                            let state = if local_tts::installed() { "idle" } else { "missing" };
+                            let state = if local_tts::installed() {
+                                "idle"
+                            } else {
+                                "missing"
+                            };
                             set(state, String::new(), false);
                         }
                     }
@@ -403,7 +412,11 @@ impl Speech {
                 if preview.is_some() {
                     continue;
                 }
-                let token = if cjk { chinese.as_ref() } else { english.as_ref() };
+                let token = if cjk {
+                    chinese.as_ref()
+                } else {
+                    english.as_ref()
+                };
                 // Selections prefer the Windows voice; without one, fall back to online audio.
                 let online_played = if system && voice.is_ok() && token.is_some() {
                     false
@@ -496,7 +509,12 @@ impl Speech {
     }
     /// Plays a short sample with an offline voice for the settings window.
     pub fn preview(&self, voice: i32) {
-        self.send(PREVIEW_TEXT, false, false, Some(voice.clamp(0, local_tts::VOICES - 1)));
+        self.send(
+            PREVIEW_TEXT,
+            false,
+            false,
+            Some(voice.clamp(0, local_tts::VOICES - 1)),
+        );
     }
     /// Applies the saved offline voice settings.
     pub fn configure(&self, enabled: bool, voice: i32) {

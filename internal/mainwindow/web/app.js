@@ -191,8 +191,14 @@
         if (input.value !== state.input) input.value = state.input;
       }
       input.disabled = false;
+      const selectionChanged = selectedKey !== state.selectedKey;
       selectedKey = state.selectedKey;
-      renderHistory(state.history || []);
+      if (state.history) {
+        renderHistory(state.history);
+      } else {
+        state.history = previous?.history || [];
+        if (selectionChanged) highlightHistory();
+      }
       renderResult(state.state);
       document.documentElement.style.setProperty("--term-size", `${state.termSize}px`);
       document.documentElement.style.setProperty("--content-size", `${state.contentSize}px`);
