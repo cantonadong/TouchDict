@@ -470,10 +470,9 @@ fn emit(source: &str) {
 struct AltState {
     pending: bool,
     forwarded: bool,
-    start: Instant,
     scan: u8,
 }
-thread_local! {static ALT_STATE:std::cell::RefCell<AltState>=std::cell::RefCell::new(AltState{pending:false,forwarded:false,start:Instant::now(),scan:0});}
+thread_local! {static ALT_STATE:std::cell::RefCell<AltState>=std::cell::RefCell::new(AltState{pending:false,forwarded:false,scan:0});}
 unsafe extern "system" fn key_hook(code: i32, wp: usize, lp: isize) -> isize {
     if code >= 0 {
         let k = unsafe { &*(lp as *const Keyboard) };
@@ -506,7 +505,6 @@ unsafe extern "system" fn key_hook(code: i32, wp: usize, lp: isize) -> isize {
                             return false;
                         }
                         s.pending = true;
-                        s.start = Instant::now();
                         s.scan = k.scan as u8;
                     }
                     return true;
@@ -528,15 +526,9 @@ unsafe extern "system" fn key_hook(code: i32, wp: usize, lp: isize) -> isize {
                 }
                 if alt && up && s.pending {
                     s.pending = false;
-                    if s.start.elapsed() < Duration::from_millis(900)
-                        && ALT_ENABLED.load(Ordering::Relaxed)
-                    {
+                    // A lone Alt always means lookup: replaying it would open app menus (e.g. Slack).
+                    if ALT_ENABLED.load(Ordering::Relaxed) {
                         emit("alt")
-                    } else {
-                        unsafe {
-                            keybd_event(0xa4, s.scan, 0, REPLAY);
-                            keybd_event(0xa4, s.scan, 2, REPLAY);
-                        }
                     }
                     return true;
                 }
