@@ -44,7 +44,8 @@ enum AppEvent {
     Captured(u64, native::Point, Result<Selection, String>),
     Mouse(native::MouseSignal),
     SpeakClicked,
-    SelectionProbed(u64, native::Point, bool),
+    /// Probe result: whether to show the button, and the selection's bottom-right corner.
+    SelectionProbed(u64, native::Point, bool, Option<native::Point>),
     SpeakCaptured(u64, native::Point, Result<Selection, String>),
     Query(Scope, u64, Selection, Option<u64>, Result<Answer, String>),
     Auth(Value, Result<(), String>, bool),
@@ -120,6 +121,8 @@ struct App {
     bubble: Option<crate::bubble::Bubble>,
     /// Speech request the clicked read-aloud button waits for before hiding.
     bubble_speech: Option<u64>,
+    /// The last attempt to make the visible popup topmost was refused.
+    popup_raise_failing: bool,
     selection_probe: u64,
     _hooks: Option<native::Hooks>,
     _instance: native::Instance,
@@ -213,6 +216,7 @@ pub fn run(instance: native::Instance) -> Result<()> {
         pending_main_size: None,
         bubble,
         bubble_speech: None,
+        popup_raise_failing: false,
         selection_probe: 0,
         _hooks: hooks,
         _instance: instance,
@@ -243,6 +247,13 @@ pub fn run(instance: native::Instance) -> Result<()> {
             Event::UserEvent(AppEvent::Trigger(source)) => app.capture(&source),
             Event::UserEvent(AppEvent::Captured(id, point, result)) => {
                 if id == app.capture_request {
+                    if let Some(bubble) = app.bubble.as_ref().filter(|b| b.held()) {
+                        crate::diagnostics::record(&format!(
+                            "bubble lookup capture: {:?}",
+                            result.as_ref().map(|s| s.text.chars().count())
+                        ));
+                        bubble.hide();
+                    }
                     match result {
                         Ok(s) => {
                             app.show_popup(point);
@@ -270,21 +281,33 @@ pub fn run(instance: native::Instance) -> Result<()> {
                 }
                 app.render_settings();
             }
-            Event::UserEvent(AppEvent::SelectionProbed(id, point, found)) => {
+            Event::UserEvent(AppEvent::SelectionProbed(id, point, found, corner)) => {
                 if found && id == app.selection_probe && !native::mouse_down() {
+                    // A corner far from where the gesture ended belongs to some other
+                    // text (an app reporting the wrong range): place from the pointer.
+                    let corner = corner.filter(|c| {
+                        (c.x - point.x).abs() < 400 && (c.y - point.y).abs() < 150
+                    });
+                    crate::diagnostics::record(&format!(
+                        "bubble: gesture end ({},{}) selection corner {:?}",
+                        point.x,
+                        point.y,
+                        corner.map(|c| (c.x, c.y))
+                    ));
                     if let Some(bubble) = app.bubble.as_mut() {
-                        bubble.show(point);
+                        bubble.show(point, corner);
                     }
                 }
             }
             Event::UserEvent(AppEvent::SpeakClicked) => {
                 if let Some(bubble) = &app.bubble {
                     let anchor = bubble.anchor();
-                    // Stay visible while the selection is read and synthesized;
-                    // hidden once sound starts (long sentences take a moment).
+                    // The button looks the selection up; it stays visible (ignoring
+                    // further clicks) until the selection has been read back.
+                    crate::diagnostics::record("bubble lookup clicked");
                     bubble.hold();
                     app.bubble_speech = None;
-                    app.speak_selection(anchor);
+                    app.lookup_selection(anchor);
                 }
             }
             Event::UserEvent(AppEvent::SpeechStarted(id)) => {
@@ -304,8 +327,19 @@ pub fn run(instance: native::Instance) -> Result<()> {
                 if id == app.capture_request {
                     match result {
                         Ok(s) => {
-                            let speech = app.speech.speak_system(&s.text);
-                            if app.bubble.as_ref().is_some_and(|b| b.held()) {
+                            let text = s.text.clone();
+                            let clicked = app.bubble.as_ref().is_some_and(|b| b.held());
+                            if !selection::clean_query(&s.text).is_empty() {
+                                // Reading aloud (button or Ctrl+Alt+S) also opens the
+                                // lookup card; the selection is read in full below, so
+                                // the card's own auto-speak is skipped here.
+                                app.show_popup(point);
+                                let auto_speak = std::mem::replace(&mut app.config.auto_speak, false);
+                                app.lookup(Scope::Popup, s, false, true);
+                                app.config.auto_speak = auto_speak;
+                            }
+                            let speech = app.speech.speak_system(&text);
+                            if clicked {
                                 app.bubble_speech = Some(speech);
                             }
                         }
@@ -432,6 +466,9 @@ pub fn run(instance: native::Instance) -> Result<()> {
                 {
                     app.save_main_size();
                 }
+                if app.popup_visible && !app.popup_topmost() {
+                    app.raise_popup();
+                }
                 if app.popup_visible && !app.popup.pinned {
                     let down = native::mouse_down();
                     let clicked = down && !app.popup_mouse_was_down;
@@ -541,6 +578,10 @@ fn make_view(
         use tao::platform::windows::WindowBuilderExtWindows;
         builder = builder.with_skip_taskbar(true);
         builder = builder.with_focusable(false);
+        // Topmost from creation and never cleared: once this popup lost topmost,
+        // Windows intermittently refused to give it back, leaving the card hidden
+        // behind the foreground window (e.g. Chrome on Google search pages).
+        builder = builder.with_always_on_top(true);
         builder = builder
             .with_minimizable(false)
             .with_maximizable(false)
@@ -759,17 +800,36 @@ impl App {
         self.fit_popup_to_screen();
         self.popup.window.set_visible(true);
         self.popup.window.set_always_on_top(true);
+        self.popup_raise_failing = false;
+        self.raise_popup();
+        self.popup_visible = true;
+        self.popup_mouse_was_down = native::mouse_down();
+    }
+    fn popup_topmost(&self) -> bool {
+        use tao::platform::windows::WindowExtWindows;
+        use windows::Win32::{
+            Foundation::HWND,
+            UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_TOPMOST},
+        };
+        let hwnd = HWND(self.popup.window.hwnd() as _);
+        unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0 }
+    }
+    /// Puts the popup above every normal window. Windows sometimes silently ignores
+    /// HWND_TOPMOST for it (seen over Chrome on Google search pages), leaving the card
+    /// hidden behind the browser, so the event loop calls this again until it sticks.
+    fn raise_popup(&mut self) {
         use tao::platform::windows::WindowExtWindows;
         use windows::Win32::{
             Foundation::HWND,
             UI::WindowsAndMessaging::{
-                HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
+                HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+                SetWindowPos,
             },
         };
-        // Raise the popup on every lookup, even if Tao already considers it topmost.
+        let hwnd = HWND(self.popup.window.hwnd() as _);
         if let Err(error) = unsafe {
             SetWindowPos(
-                HWND(self.popup.window.hwnd() as _),
+                hwnd,
                 Some(HWND_TOPMOST),
                 0,
                 0,
@@ -780,8 +840,16 @@ impl App {
         } {
             crate::diagnostics::record(&format!("Could not raise lookup popup: {error}"));
         }
-        self.popup_visible = true;
-        self.popup_mouse_was_down = native::mouse_down();
+        let topmost = self.popup_topmost();
+        if topmost == self.popup_raise_failing {
+            // Logged on changes only; the retry runs every 30 ms.
+            crate::diagnostics::record(if topmost {
+                "lookup popup raised after retry"
+            } else {
+                "lookup popup refused topmost; retrying"
+            });
+            self.popup_raise_failing = !topmost;
+        }
     }
     fn fit_popup_to_screen(&self) {
         let Some(area) = self.popup_trigger.and_then(native::work_area) else {
@@ -823,7 +891,9 @@ impl App {
         }
         let view = self.view_mut(scope);
         view.pinned = false;
-        view.window.set_always_on_top(false);
+        if scope != Scope::Popup {
+            view.window.set_always_on_top(false);
+        }
         self.render();
     }
     fn hide_popup(&mut self) {
@@ -851,13 +921,14 @@ impl App {
         };
         match signal {
             native::MouseSignal::Down(point) => {
+
                 if !bubble.contains(point) {
                     bubble.hide();
                 }
             }
             native::MouseSignal::Dismiss => bubble.hide(),
             native::MouseSignal::Selected(point, ibeam) => {
-                // Selections inside TouchDict's own windows are not read aloud from here.
+                // Selections inside TouchDict's own windows are not looked up from here.
                 if self.paused
                     || !self.config.speak_bubble_enabled
                     || !native::external_foreground()
@@ -866,17 +937,22 @@ impl App {
                     return;
                 }
                 self.selection_probe += 1;
-                if ibeam {
-                    bubble.show(point);
-                    return;
-                }
-                // Not started on a text cursor (custom cursors, window drags): confirm
-                // through UI Automation that something is really selected.
+                // UI Automation reports where the selection ends, so the button can sit
+                // at its bottom-right corner. Gestures not started on a text cursor
+                // (custom cursors, window drags) also need it to confirm a selection;
+                // on a text cursor the button shows anyway, placed from the pointer.
                 let id = self.selection_probe;
                 let p = self.proxy.clone();
                 thread::spawn(move || {
-                    let found = selection::capture("probe", point).is_ok();
-                    let _ = p.send_event(AppEvent::SelectionProbed(id, point, found));
+                    let probe = selection::capture("probe", point).ok();
+                    let found = ibeam || probe.is_some();
+                    let corner = probe
+                        .and_then(|s| s.bounds)
+                        .map(|b| native::Point { x: b[2], y: b[3] })
+                        // Apps without UI Automation text (Sublime Text): find the
+                        // highlighted selection on screen instead.
+                        .or_else(|| found.then(|| crate::bubble::highlight_corner(point)).flatten());
+                    let _ = p.send_event(AppEvent::SelectionProbed(id, point, found, corner));
                 });
             }
         }
@@ -891,6 +967,22 @@ impl App {
         thread::spawn(move || {
             let result = selection::capture("speak", point).map_err(|e| e.to_string());
             let _ = p.send_event(AppEvent::SpeakCaptured(id, point, result));
+        });
+    }
+    /// Reads the selection at `point` and opens the lookup card, like the Alt key.
+    fn lookup_selection(&mut self, point: native::Point) {
+        if self.paused {
+            if let Some(bubble) = &self.bubble {
+                bubble.hide();
+            }
+            return;
+        }
+        self.capture_request += 1;
+        let id = self.capture_request;
+        let p = self.proxy.clone();
+        thread::spawn(move || {
+            let result = selection::capture("speak", point).map_err(|e| e.to_string());
+            let _ = p.send_event(AppEvent::Captured(id, point, result));
         });
     }
     fn refresh_tray(&self) {
@@ -1217,7 +1309,10 @@ impl App {
             "pin" => {
                 let view = self.view_mut(scope);
                 view.pinned = !view.pinned;
-                view.window.set_always_on_top(view.pinned);
+                // The popup is always topmost; pinning only stops it hiding on outside clicks.
+                if scope != Scope::Popup {
+                    view.window.set_always_on_top(view.pinned);
+                }
                 self.render();
             }
             "preview-voice" => {

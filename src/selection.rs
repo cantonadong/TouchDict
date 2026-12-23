@@ -209,13 +209,23 @@ pub fn capture_in_process(source: &str, point: Point) -> Result<Selection> {
         }
     }
     let _com = Com;
+    if source == "probe" {
+        // TouchDict runs DPI-unaware, but a probe's point comes from the mouse hook in
+        // physical pixels and its selection rectangle places the lookup button, also
+        // in physical pixels: read UI Automation in per-monitor coordinates.
+        unsafe {
+            windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
+                windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            );
+        }
+    }
     if source == "speak" || source == "probe" {
         // Read the whole selection, including Chinese passages, for text-to-speech.
         // A probe only checks for a selection and must never touch the clipboard.
-        let text = match read_uia(point, false, SPEAK_LIMIT) {
-            Ok(s) => s.text,
+        let (text, bounds) = match read_uia(point, false, SPEAK_LIMIT) {
+            Ok(s) => (s.text, s.bounds),
             Err(e) if source == "probe" => return Err(e),
-            Err(_) => crate::native::copy_selected()?,
+            Err(_) => (crate::native::copy_selected()?, None),
         };
         let text: String = clean_text(&text)
             .chars()
@@ -227,6 +237,7 @@ pub fn capture_in_process(source: &str, point: Point) -> Result<Selection> {
         );
         return Ok(Selection {
             text,
+            bounds,
             source: source.into(),
             ..Default::default()
         });
@@ -361,6 +372,8 @@ fn read_uia(point: Point, hover: bool, limit: i32) -> Result<Selection> {
                 if speak {
                     return Ok(Selection {
                         text,
+                        // The selection's last line, so the lookup button can sit at its end.
+                        bounds: range_rect(&range, true),
                         ..Default::default()
                     });
                 }
@@ -424,6 +437,11 @@ unsafe extern "system" {
     fn SafeArrayDestroy(array: *mut c_void) -> i32;
 }
 fn range_bounds(range: &IUIAutomationTextRange) -> Option<[i32; 4]> {
+    range_rect(range, false)
+}
+/// One of the range's line rectangles as [left, top, right, bottom]: the first,
+/// or with `last` the final line's.
+fn range_rect(range: &IUIAutomationTextRange, last: bool) -> Option<[i32; 4]> {
     unsafe {
         let array = range.GetBoundingRectangles().ok()? as *mut c_void;
         if array.is_null() {
@@ -439,7 +457,9 @@ fn range_bounds(range: &IUIAutomationTextRange) -> Option<[i32; 4]> {
             && SafeArrayAccessData(array, &mut data) >= 0
         {
             if !data.is_null() {
-                let b = std::slice::from_raw_parts(data as *const f64, 4);
+                let lines = (upper - lower + 1) as usize / 4;
+                let first = if last { (lines.max(1) - 1) * 4 } else { 0 };
+                let b = std::slice::from_raw_parts((data as *const f64).add(first), 4);
                 if b.iter().all(|x| x.is_finite()) && b[2] > 0.0 && b[3] > 0.0 {
                     bounds = Some([
                         b[0] as i32,
