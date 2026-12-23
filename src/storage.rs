@@ -54,7 +54,10 @@ impl MainWindowSize {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
+    /// `chatgpt:<slug>` or `claude:<model id>`.
     pub model: String,
+    /// Lookups may use the local Claude Code sign-in.
+    pub claude_enabled: bool,
     pub hotkey_enabled: bool,
     pub alt_enabled: bool,
     pub auto_speak: bool,
@@ -73,6 +76,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             model: String::new(),
+            claude_enabled: false,
             hotkey_enabled: true,
             alt_enabled: true,
             auto_speak: true,
@@ -99,7 +103,7 @@ impl Config {
             c.term_font_size = 23;
             c.content_font_size = 15;
         }
-        if !c.model.starts_with("chatgpt:") {
+        if !c.model.starts_with("chatgpt:") && !c.model.starts_with("claude:") {
             c.model.clear();
         }
         c.term_font_size = c.term_font_size.clamp(20, 48);
@@ -110,7 +114,11 @@ impl Config {
     pub fn save(&self) -> Result<()> {
         let path = config_dir().join("settings.json");
         let mut v = serde_json::to_value(self)?;
-        v["modelProvider"] = json!("codex");
+        v["modelProvider"] = json!(if self.model.starts_with("claude:") {
+            "claude"
+        } else {
+            "codex"
+        });
         v["typographyVersion"] = json!(1);
         atomic_write(&path, &serde_json::to_vec_pretty(&v)?)
     }

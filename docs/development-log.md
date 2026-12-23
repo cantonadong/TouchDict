@@ -1,5 +1,15 @@
 # TouchDict 开发日志
 
+## 2026-12-24 新增 Claude 查词
+
+- 需求：Codex 经常受限，增加 Claude 作为另一个服务商；设置页先选服务商，再选模型，不自动切换。
+- 实现（`src/claude.rs`）：后台调用本机 Claude Code（`claude -p`），使用它自己的登录，TouchDict 不读取也不保存凭据。禁用工具、自定义配置和会话保存；移除环境里的 `ANTHROPIC_API_KEY`，避免走 API 计费。
+- 模型列表写在 `claude::MODELS`，为 2026-12-24 用用户账号实测可用的 12 个，按 API 单价降序；默认 Haiku 5.5。Fable 5 / 5.1 / 5.2 提示用量点数用完，未列入。配置里存为 `claude:<模型 id>`；`claudeEnabled` 只表示在 TouchDict 里启用，断开不会退出 Claude Code。
+- 未登录时设置页按钮变为“登录”，打开 `claude auth login` 控制台窗口。托盘“模型”菜单按 Codex / Claude 分成两个子菜单。
+- npm 安装的 `claude.cmd` 只是脚本，程序直接找旁边的 `claude.exe`，避免 cmd 转义参数。
+- 界面预览：`ui/preview/claude-settings.html`。
+- 设置窗口原来单栏高 957 像素，接近一屏：改为左右两栏（窄于 760 像素时恢复单栏），并限制在屏幕工作区内，超出时内部滚动、保存按钮固定在底部。
+
 ## 2026-12-23 查词按钮图标发虚
 
 - 问题：悬浮查词按钮的放大镜发虚。

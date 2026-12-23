@@ -1,5 +1,6 @@
 use crate::{
     auth::SharedAuth,
+    claude,
     model::{self, Answer, Selection},
     storage::Config,
 };
@@ -23,7 +24,18 @@ impl Backend {
         })
     }
     pub fn lookup(&self, c: &Config, s: &Selection) -> Result<Answer> {
-        self.lookup_once(c, s, None)
+        match c.model.strip_prefix("claude:") {
+            Some(name) => Self::lookup_claude(name, s),
+            None => self.lookup_once(c, s, None),
+        }
+    }
+    fn lookup_claude(name: &str, s: &Selection) -> Result<Answer> {
+        let raw = claude::ask(name, model::INSTRUCTIONS, &input(s, None))?;
+        model::parse_answer(&raw, s).or_else(|error| {
+            crate::diagnostics::record(&format!("Claude validation failed: {error}"));
+            let input = input(s, Some(&error.to_string()));
+            model::parse_answer(&claude::ask(name, model::INSTRUCTIONS, &input)?, s)
+        })
     }
     fn lookup_once(&self, c: &Config, s: &Selection, correction: Option<&str>) -> Result<Answer> {
         let started = Instant::now();
@@ -31,19 +43,14 @@ impl Backend {
             .model
             .strip_prefix("chatgpt:")
             .filter(|v| !v.is_empty())
-            .context("请先在设置中连接 Codex 并选择模型")?;
+            .context("请先在设置中连接账号并选择模型")?;
         let token = self
             .auth
             .lock()
             .map_err(|_| anyhow::anyhow!("授权服务不可用"))?
             .token()?;
         let auth_ms = started.elapsed().as_millis();
-        let mut input = model::prompt(s);
-        if let Some(reason) = correction {
-            input.push_str(&format!(
-                "\n上次生成的结果未通过校验：{reason}。请重新生成完整 JSON，补齐对应结果类型的必填字段。明显拼写错误应返回 suggestions 和正确的完整查询词语，不要为错拼生成释义或例句。仅 definition 类型的词语结果需要英文例句，例句必须包含 selection 的完整原词，不得改用其变形；可调整句子主语或使用情态动词来保证语法自然。"
-            ));
-        }
+        let input = input(s, correction);
         let mut body = json!({"model":name,"instructions":model::INSTRUCTIONS,"input":[{"role":"user","content":input}],"store":false,"stream":true});
         if name == "gpt-5.6-luna" {
             body["reasoning"] = json!({"effort":"low"});
@@ -164,6 +171,15 @@ impl Backend {
             }
         }
     }
+}
+fn input(s: &Selection, correction: Option<&str>) -> String {
+    let mut input = model::prompt(s);
+    if let Some(reason) = correction {
+        input.push_str(&format!(
+            "\n上次生成的结果未通过校验：{reason}。请重新生成完整 JSON，补齐对应结果类型的必填字段。明显拼写错误应返回 suggestions 和正确的完整查询词语，不要为错拼生成释义或例句。仅 definition 类型的词语结果需要英文例句，例句必须包含 selection 的完整原词，不得改用其变形；可调整句子主语或使用情态动词来保证语法自然。"
+        ));
+    }
+    input
 }
 fn http_error(status: u16) -> anyhow::Error {
     anyhow::anyhow!(match status {

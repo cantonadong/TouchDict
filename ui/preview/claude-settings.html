@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>预览 · Claude 查词设置（模拟数据）</title>
+<link rel="stylesheet" href="../settings.css">
+<style>
+/* 仅预览用 */
+.states{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;padding:12px;background:#26364a}
+.states button{border:1px solid #52647c;border-radius:7px;background:transparent;color:#dfe7f2;padding:5px 12px;font-size:13px}
+.states button[aria-pressed=true]{background:white;color:#26364a}
+dialog{height:auto;max-height:none}
+</style></head><body>
+<nav class="states" id="states" aria-label="预览状态"></nav>
+<dialog open><div class="settings-layout"><main>
+ <section><h2>账号</h2><div class="settings-box account-box">
+  <div class="account-row"><div class="account-info"><b>Codex</b><span id="codex-info"></span></div><button id="codex-badge" class="account-action"></button></div>
+  <div class="account-row"><div class="account-info"><b>Claude</b><span id="claude-info"></span></div><button id="claude-badge" class="account-action"></button></div>
+  <div class="models">
+   <div class="model-row"><label for="provider">服务商</label><select id="provider"></select></div>
+   <div class="model-row"><label for="model">模型</label><button id="refresh" aria-label="刷新模型列表" title="刷新模型列表">↻</button><select id="model"></select></div>
+  </div>
+ </div></section>
+ <footer><button id="save-settings">保存</button><button>取消</button></footer>
+</main></div></dialog>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const ok={codex:{on:true,info:"user@example.com"},claude:{on:true,info:"使用本机 Claude Code 的登录"}};
+const states={
+ "正常":ok,
+ "Claude 未连接":{...ok,claude:{on:false,info:"未连接"}},
+ "检测中":{...ok,claude:{busy:true,info:"正在检测 Claude Code…"}},
+ "未安装":{...ok,claude:{on:false,error:true,info:"未找到 Claude Code，请安装后重试",action:"重试"}},
+ "未登录":{...ok,claude:{on:false,error:true,info:"Claude Code 尚未登录",action:"登录"}},
+ "只用 Claude":{...ok,codex:{on:false,info:"未连接"}},
+ "都未连接":{codex:{on:false,info:"未连接"},claude:{on:false,info:"未连接"}},
+ "超长账号":{...ok,codex:{on:true,info:"a.very.long.account.name.for.layout.testing.purposes@subdomain.example.com"}}
+};
+const models={codex:[["c1","Codex 模型 A"],["c2","Codex 模型 B"]],claude:[["haiku","Claude Haiku 5.5"],["sonnet","Claude Sonnet 5.6"]]};
+const names={codex:"Codex",claude:"Claude"},chosen={codex:"c1",claude:"haiku"};
+let state=structuredClone(ok),provider="codex";
+function badge(key,name){
+ const s=state[key],b=$(name+"-badge"),info=$(name+"-info");
+ info.textContent=s.info;info.classList.toggle("error",!!s.error);
+ b.disabled=!!s.busy;b.classList.toggle("connected",!!s.on);
+ const label=s.busy?"检测中":s.on?"已连接":s.action||"连接";
+ b.textContent=label;
+ b.onmouseenter=()=>{if(s.on)b.textContent="断开"};
+ b.onmouseleave=()=>{b.textContent=label};
+ b.onclick=()=>{s.on=!s.on;s.error=false;s.action="";s.info=s.on?ok[key].info:"未连接";render()};
+}
+function render(){
+ badge("codex","codex");badge("claude","claude");
+ const connected=Object.keys(names).filter(key=>state[key].on);
+ if(!connected.includes(provider))provider=connected[0]||"";
+ const p=$("provider"),m=$("model");
+ p.replaceChildren(...Object.keys(names).map(key=>{const o=new Option(names[key]+(state[key].on?"":"（未连接）"),key);o.disabled=!state[key].on;return o}));
+ if(!provider)p.prepend(new Option("请先连接账号",""));
+ p.value=provider;p.disabled=!provider;
+ m.replaceChildren(...(provider?models[provider].map(([id,label])=>new Option(label,id)):[new Option("请先连接账号","")]));
+ m.value=provider?chosen[provider]:"";m.disabled=!provider;$("refresh").disabled=!provider;
+}
+$("provider").onchange=()=>{provider=$("provider").value;render()};
+$("model").onchange=()=>{chosen[provider]=$("model").value};
+for(const name of Object.keys(states)){
+ const b=document.createElement("button");b.textContent=name;
+ b.onclick=()=>{state=structuredClone(states[name]);provider="codex";render();
+  for(const x of $("states").children)x.setAttribute("aria-pressed",String(x===b))};
+ $("states").append(b);
+}
+$("states").children[Math.max(0,Object.keys(states).indexOf(decodeURIComponent(location.hash.slice(1))))].click();
+</script></body></html>

@@ -1,5 +1,6 @@
 use crate::{
     auth::Auth,
+    claude,
     model::{Answer, Definition, Selection},
     native,
     pages::{self, Page},
@@ -50,6 +51,7 @@ enum AppEvent {
     Query(Scope, u64, Selection, Option<u64>, Result<Answer, String>),
     Auth(Value, Result<(), String>, bool),
     Models(Value, Result<(), String>),
+    Claude(Result<claude::Status, String>),
     Export(Result<(), String>),
     SpeechStatus,
     /// Speech request started playing (or ended without sound).
@@ -111,6 +113,10 @@ struct App {
     models_message: String,
     auth_message: String,
     auth_cancel: Option<Arc<AtomicBool>>,
+    claude_busy: bool,
+    /// Progress or failure of the last Claude connection attempt.
+    claude_message: String,
+    claude_logged_out: bool,
     paused: bool,
     selected_key: String,
     capture_request: u64,
@@ -129,24 +135,18 @@ struct App {
 }
 
 pub fn run(instance: native::Instance) -> Result<()> {
-    let config = Config::load()?;
+    let mut config = Config::load()?;
     let history = History::load()?;
     let auth = Auth::load().unwrap_or_else(|e| {
         native::show_error(&format!("已有订阅连接无法读取，请重新授权：{e}"));
         Auth::empty()
     });
-    let mut config = config;
-    if !auth
-        .saved
-        .models
-        .iter()
-        .any(|m| config.model == format!("chatgpt:{}", m.slug))
-    {
-        if let Some(model) = auth.saved.models.first() {
-            config.model = format!("chatgpt:{}", model.slug);
-        }
-    }
     let auth_status = auth.status();
+    // An empty list means nothing to choose from yet: keep the saved model.
+    let models = available_models(&auth_status, config.claude_enabled);
+    if !models.is_empty() {
+        config.model = pick_model(&models, &config.model);
+    }
     let auth = Arc::new(Mutex::new(auth));
     let backend = Arc::new(Backend::new(auth)?);
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
@@ -207,6 +207,9 @@ pub fn run(instance: native::Instance) -> Result<()> {
         models_message: String::new(),
         auth_message: String::new(),
         auth_cancel: None,
+        claude_busy: false,
+        claude_message: String::new(),
+        claude_logged_out: false,
         paused: false,
         selected_key: String::new(),
         capture_request: 0,
@@ -385,30 +388,11 @@ pub fn run(instance: native::Instance) -> Result<()> {
                 app.auth_status = status;
                 let previous_model = app.config.model.clone();
                 let connected = app.auth_status["connected"].as_bool().unwrap_or(false);
-                if !connected {
-                    app.config.model.clear();
+                if !connected || (activate && result.is_ok()) {
+                    app.config.model = pick_model(&app.models(), &app.config.model);
                 }
                 app.auth_message = match result {
                     Ok(()) => {
-                        if activate {
-                            if let Some(model) = app.auth_status["models"]
-                                .as_array()
-                                .and_then(|v| {
-                                    v.iter()
-                                        .find(|m| m["id"] == app.config.model)
-                                        .or_else(|| v.first())
-                                })
-                                .and_then(|v| v["id"].as_str())
-                            {
-                                app.config.model = model.into();
-                                if let Err(e) = app.config.save() {
-                                    app.notice(
-                                        Scope::Main,
-                                        &format!("已连接，但模型保存失败：{e}"),
-                                    );
-                                }
-                            }
-                        }
                         if connected {
                             "已连接，可开始查词。".into()
                         } else {
@@ -418,15 +402,26 @@ pub fn run(instance: native::Instance) -> Result<()> {
                     Err(e) => e,
                 };
                 if previous_model != app.config.model {
-                    app.main.request += 1;
-                    app.popup.request += 1;
-                    app.main.state = State::default();
-                    app.popup.state = State::default();
+                    app.reset_results();
                     if let Err(e) = app.config.save() {
                         app.notice(Scope::Main, &e.to_string());
                     }
                 }
                 app.refresh_tray();
+                app.render();
+            }
+            Event::UserEvent(AppEvent::Claude(result)) => {
+                app.claude_busy = false;
+                app.claude_logged_out = matches!(result, Ok(claude::Status::LoggedOut));
+                app.claude_message = match result {
+                    Ok(claude::Status::Ready) => {
+                        app.set_claude_enabled(true);
+                        String::new()
+                    }
+                    Ok(claude::Status::Missing) => "未找到 Claude Code，请安装后重试".into(),
+                    Ok(claude::Status::LoggedOut) => "Claude Code 尚未登录".into(),
+                    Err(error) => error,
+                };
                 app.render();
             }
             Event::UserEvent(AppEvent::Export(result)) => app.notice(
@@ -558,7 +553,7 @@ fn make_view(
             .map(|s| PhysicalSize::new(s.width, s.height))
             .unwrap_or(PhysicalSize::new(1000, 720)),
         Scope::Popup => PhysicalSize::new(600, 180),
-        Scope::Settings => PhysicalSize::new(640, 620),
+        Scope::Settings => PhysicalSize::new(960, 620),
     };
     let mut builder = WindowBuilder::new()
         .with_title(if scope == Scope::Settings {
@@ -626,6 +621,38 @@ fn make_view(
         input_revision: 0,
     })
 }
+/// Models of every connected provider as (id, label), Codex first.
+fn available_models(auth: &Value, claude_enabled: bool) -> Vec<(String, String)> {
+    let mut models: Vec<(String, String)> = auth["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| Some((m["id"].as_str()?.into(), m["label"].as_str()?.into())))
+        .collect();
+    if claude_enabled {
+        models.extend(
+            claude::MODELS
+                .iter()
+                .map(|(id, label)| (format!("claude:{id}"), label.to_string())),
+        );
+    }
+    models
+}
+/// Keeps the current model while it is available, otherwise takes the first Codex
+/// model or the default Claude one.
+fn pick_model(models: &[(String, String)], current: &str) -> String {
+    models
+        .iter()
+        .find(|(id, _)| id == current)
+        .or_else(|| models.iter().find(|(id, _)| id.starts_with("chatgpt:")))
+        .or_else(|| {
+            models
+                .iter()
+                .find(|(id, _)| id.strip_prefix("claude:") == Some(claude::DEFAULT_MODEL))
+        })
+        .map(|(id, _)| id.clone())
+        .unwrap_or_default()
+}
 fn icon_pixels() -> Result<(Vec<u8>, u32, u32)> {
     let image = image::load_from_memory_with_format(
         include_bytes!("../assets/touchdict.ico"),
@@ -642,7 +669,7 @@ fn window_icon() -> Result<tao::window::Icon> {
 fn make_tray(proxy: &EventLoopProxy<AppEvent>) -> Result<Tray> {
     let menu = Menu::new();
     let open = MenuItem::with_id("open", "打开 TouchDict", true, None);
-    let models = Submenu::new("Codex 模型", true);
+    let models = Submenu::new("模型", true);
     let settings = MenuItem::with_id("settings", "账号与设置…", true, None);
     let pause = CheckMenuItem::with_id("pause", "监听取词", true, true, None);
     let quit = MenuItem::with_id("quit", "退出", true, None);
@@ -672,7 +699,7 @@ fn make_tray(proxy: &EventLoopProxy<AppEvent>) -> Result<Tray> {
     let (pixels, width, height) = icon_pixels()?;
     let icon = tray_icon::Icon::from_rgba(pixels, width, height)?;
     let tray = TrayIconBuilder::new()
-        .with_tooltip("TouchDict · Codex 划词词典")
+        .with_tooltip("TouchDict · 划词词典")
         .with_icon(icon)
         .with_menu(Box::new(menu))
         // The menu belongs to right-click only; left double-click opens the main window.
@@ -685,6 +712,49 @@ fn make_tray(proxy: &EventLoopProxy<AppEvent>) -> Result<Tray> {
     })
 }
 impl App {
+    fn models(&self) -> Vec<(String, String)> {
+        available_models(&self.auth_status, self.config.claude_enabled)
+    }
+    /// Drops shown results and pending queries after the model changed.
+    fn reset_results(&mut self) {
+        self.main.request += 1;
+        self.popup.request += 1;
+        self.main.state = State::default();
+        self.popup.state = State::default();
+    }
+    fn set_claude_enabled(&mut self, enabled: bool) {
+        let old = self.config.clone();
+        self.config.claude_enabled = enabled;
+        self.config.model = pick_model(&self.models(), &self.config.model);
+        if let Err(e) = self.config.save() {
+            self.config = old;
+            self.notice(Scope::Settings, &e.to_string());
+        } else if old.model != self.config.model {
+            self.reset_results();
+        }
+        self.refresh_tray();
+    }
+    /// Checks the Claude Code sign-in, opening its login first when requested.
+    fn connect_claude(&mut self, login: bool) {
+        if self.claude_busy {
+            return;
+        }
+        self.claude_busy = true;
+        self.claude_message = if login {
+            "请在打开的窗口中完成登录…"
+        } else {
+            "正在检测 Claude Code…"
+        }
+        .into();
+        self.render();
+        let p = self.proxy.clone();
+        thread::spawn(move || {
+            let result = if login { claude::login() } else { Ok(()) }
+                .and_then(|_| claude::status())
+                .map_err(|e| e.to_string());
+            let _ = p.send_event(AppEvent::Claude(result));
+        });
+    }
     fn save_main_size(&mut self) {
         if let Some((_, size)) = self.pending_main_size.take() {
             if let Err(error) = (MainWindowSize {
@@ -751,7 +821,7 @@ impl App {
         }
     }
     fn settings_snapshot(&self) -> Value {
-        json!({"config":self.config,"auth":self.auth_status,"authBusy":self.auth_busy,"authMessage":self.auth_message,"modelsBusy":self.models_busy,"modelsMessage":self.models_message,"localSpeech":self.speech.local_status(),"voicePack":{"path":crate::local_tts::dir(),"installed":crate::local_tts::installed(),"status":self.voice_pack.lock().unwrap().clone()}})
+        json!({"config":self.config,"auth":self.auth_status,"authBusy":self.auth_busy,"authMessage":self.auth_message,"modelsBusy":self.models_busy,"modelsMessage":self.models_message,"claude":{"connected":self.config.claude_enabled,"busy":self.claude_busy,"message":self.claude_message,"loggedOut":self.claude_logged_out,"defaultModel":format!("claude:{}",claude::DEFAULT_MODEL),"models":available_models(&Value::Null,true).into_iter().map(|(id,label)|json!({"id":id,"label":label})).collect::<Vec<_>>()},"localSpeech":self.speech.local_status(),"voicePack":{"path":crate::local_tts::dir(),"installed":crate::local_tts::installed(),"status":self.voice_pack.lock().unwrap().clone()}})
     }
     /// Refreshes only the settings window, e.g. when the offline voice loads.
     fn render_settings(&self) {
@@ -770,6 +840,7 @@ impl App {
     }
     fn show_main(&mut self, settings: bool) {
         if settings {
+            self.fit_settings_to_screen(0);
             self.settings.window.set_visible(true);
             self.settings.window.set_focus();
             if self.settings.ready {
@@ -849,6 +920,36 @@ impl App {
                 "lookup popup refused topmost; retrying"
             });
             self.popup_raise_failing = !topmost;
+        }
+    }
+    /// Grows the settings window to `wanted` height, but keeps it inside the work
+    /// area of its monitor; anything taller scrolls.
+    fn fit_settings_to_screen(&self, wanted: u32) {
+        let window = &self.settings.window;
+        let inner = window.inner_size();
+        let outer = window.outer_size();
+        let Ok(position) = window.outer_position() else {
+            return;
+        };
+        let Some(area) = native::work_area(native::Point {
+            x: position.x + outer.width as i32 / 2,
+            y: position.y + outer.height as i32 / 2,
+        }) else {
+            return;
+        };
+        let border = outer.height.saturating_sub(inner.height);
+        let available = (area.bottom - area.top).max(1) as u32;
+        let height = inner
+            .height
+            .max(wanted)
+            .min(available.saturating_sub(border).max(1));
+        if height != inner.height {
+            window.set_inner_size(PhysicalSize::new(inner.width, height));
+        }
+        let lowest = area.bottom - (height + border) as i32;
+        let y = position.y.min(lowest).max(area.top);
+        if y != position.y {
+            window.set_outer_position(PhysicalPosition::new(position.x, y));
         }
     }
     fn fit_popup_to_screen(&self) {
@@ -988,24 +1089,33 @@ impl App {
     fn refresh_tray(&self) {
         self.tray.pause.set_checked(!self.paused);
         while self.tray.models.remove_at(0).is_some() {}
-        if let Some(models) = self.auth_status["models"].as_array() {
-            for m in models {
-                if let (Some(id), Some(label)) = (m["id"].as_str(), m["label"].as_str()) {
-                    let item = CheckMenuItem::with_id(
-                        format!("model:{id}"),
-                        label,
-                        true,
-                        self.config.model == id,
-                        None,
-                    );
-                    let _ = self.tray.models.append(&item);
-                }
+        // One submenu per provider keeps the menu short.
+        let models = self.models();
+        for (name, prefix) in [("Codex", "chatgpt:"), ("Claude", "claude:")] {
+            if !models.iter().any(|(id, _)| id.starts_with(prefix)) {
+                continue;
             }
+            let title = if self.config.model.starts_with(prefix) {
+                format!("{name}（当前）")
+            } else {
+                name.to_string()
+            };
+            let group = Submenu::new(title, true);
+            for (id, label) in models.iter().filter(|(id, _)| id.starts_with(prefix)) {
+                let _ = group.append(&CheckMenuItem::with_id(
+                    format!("model:{id}"),
+                    label,
+                    true,
+                    self.config.model == *id,
+                    None,
+                ));
+            }
+            let _ = self.tray.models.append(&group);
         }
         if self.tray.models.items().is_empty() {
             let _ = self.tray.models.append(&MenuItem::with_id(
                 "settings",
-                "请先连接 Codex",
+                "请先连接账号",
                 true,
                 None,
             ));
@@ -1174,20 +1284,14 @@ impl App {
             }
             _ => {
                 if let Some(model) = id.strip_prefix("model:") {
-                    if self.auth_status["models"]
-                        .as_array()
-                        .is_some_and(|m| m.iter().any(|v| v["id"] == model))
-                    {
+                    if self.models().iter().any(|(id, _)| id == model) {
                         let old = self.config.model.clone();
                         self.config.model = model.into();
                         if let Err(e) = self.config.save() {
                             self.config.model = old;
                             self.notice(Scope::Main, &e.to_string());
                         } else {
-                            self.main.request += 1;
-                            self.popup.request += 1;
-                            self.main.state = State::default();
-                            self.popup.state = State::default();
+                            self.reset_results();
                         }
                         self.refresh_tray();
                         self.render();
@@ -1276,12 +1380,7 @@ impl App {
             "settings-height" => {
                 if scope == Scope::Settings {
                     let height = v["height"].as_u64().unwrap_or(0).min(10000) as u32;
-                    if height > self.settings.window.inner_size().height {
-                        let width = self.settings.window.inner_size().width;
-                        self.settings
-                            .window
-                            .set_inner_size(PhysicalSize::new(width, height));
-                    }
+                    self.fit_settings_to_screen(height);
                 }
             }
             "content-height" => {
@@ -1413,17 +1512,24 @@ impl App {
                 }
             }
             "refresh-models" | "disconnect" => self.account_action(action),
+            "connect-claude" => self.connect_claude(false),
+            "login-claude" => self.connect_claude(true),
+            "disconnect-claude" => {
+                if !self.claude_busy {
+                    self.set_claude_enabled(false);
+                    self.render();
+                }
+            }
             "save-settings" => {
                 let mut c: Config = serde_json::from_value(v["config"].clone())?;
                 c.term_font_size = c.term_font_size.clamp(20, 48);
                 c.content_font_size = c.content_font_size.clamp(12, 24);
                 c.local_voice = c.local_voice.clamp(0, crate::local_tts::VOICES - 1);
+                c.claude_enabled = self.config.claude_enabled;
                 if !c.model.is_empty() {
                     anyhow::ensure!(
-                        self.auth_status["models"]
-                            .as_array()
-                            .is_some_and(|models| models.iter().any(|m| m["id"] == c.model)),
-                        "请选择账号返回的 Codex 模型"
+                        self.models().iter().any(|(id, _)| *id == c.model),
+                        "请选择已连接账号的模型"
                     )
                 };
                 native::sync_startup(c.startup_enabled)?;

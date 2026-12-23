@@ -27,32 +27,39 @@
   $("voice-hint").textContent=voiceHints[key]+(key==="dlerror"?pack.error:key==="error"&&local.message?`（${local.message}）`:"");
   $("voice-hint").classList.toggle("error",key==="error"||key==="dlerror");
  }
- let snapshot,dirty=false,accountHovered=false,selectedModel="";
- function accountLabel(){const connected=!!snapshot?.auth?.connected;$("auth-badge").textContent=connected?(accountHovered?"断开":"已连接"):"连接"}
+ const providers={codex:"Codex",claude:"Claude"},chosen={codex:"",claude:""};
+ let snapshot,dirty=false,provider="",hovered="";
+ const modelsOf=key=>(key==="codex"?snapshot.auth?.models:snapshot.claude?.models)||[];
+ const isConnected=key=>!!(key==="codex"?snapshot.auth:snapshot.claude)?.connected;
+ const options=(select,items)=>select.replaceChildren(...items.map(([value,text,disabled])=>{const option=new Option(text,value);option.disabled=!!disabled;return option}));
+ function renderAccount(key){
+  const badge=$(key+"-badge"),info=$(key+"-info"),connected=isConnected(key),claude=snapshot.claude||{};
+  const busy=key==="codex"?!!snapshot.authBusy:!!claude.busy,failed=key==="claude"&&!connected&&!busy&&!!claude.message;
+  info.textContent=key==="codex"?(busy?snapshot.authMessage:connected?snapshot.auth.email||"已连接":"未连接"):busy||failed?claude.message:connected?"使用本机 Claude Code 的登录":"未连接";
+  info.classList.toggle("error",failed);
+  badge.disabled=busy;badge.classList.toggle("connected",connected);
+  badge.textContent=busy?(key==="claude"?"检测中":connected?"处理中":"连接中"):connected?(hovered===key?"断开":"已连接"):failed?(claude.loggedOut?"登录":"重试"):"连接";
+  if(key==="codex")badge.title=snapshot.authMessage||(connected?"已连接":"连接 OpenAI 账号");
+ }
  function render(){
   if(!snapshot)return;
-  const auth=snapshot.auth||{},busy=snapshot.authBusy;
-  $("account-name").textContent=auth.email||"";
-  accountLabel();
-  $("auth-badge").classList.toggle("connected",!!auth.connected);
-  $("auth-badge").title=snapshot.authMessage||(auth.connected?"已连接":"连接 OpenAI 账号");
-  $("auth-badge").disabled=busy;
-  $("refresh-models").disabled=!auth.connected||busy||snapshot.modelsBusy;
-  $("refresh-models").title=snapshot.modelsMessage||"刷新模型列表";
-  $("refresh-models").setAttribute("aria-busy",String(!!snapshot.modelsBusy));
-  const model=$("model"),previous=model.value||selectedModel,models=auth.models||[];
-  model.disabled=!!snapshot.modelsBusy;
-  $("save-settings").disabled=!!snapshot.modelsBusy;
-  model.replaceChildren();
-  if(snapshot.modelsBusy){const option=document.createElement("option");option.value="";option.textContent="更新中";model.append(option)}
-  else if(!models.length){const option=document.createElement("option");option.value="";option.textContent="请先连接账号";model.append(option)}
-  else{for(const item of models){const option=document.createElement("option");option.value=item.id;option.textContent=item.label||item.id.replace("chatgpt:","");model.append(option)}model.value=dirty&&models.some(m=>m.id===previous)?previous:snapshot.config.model;if(!model.value)model.selectedIndex=0}
-  if(!snapshot.modelsBusy)selectedModel=model.value;
+  for(const key in providers)renderAccount(key);
+  if(!dirty){const current=snapshot.config.model||"";provider=current.startsWith("claude:")?"claude":"codex";if(current)chosen[provider]=current}
+  if(!isConnected(provider))provider=Object.keys(providers).find(isConnected)||"";
+  options($("provider"),[...(provider?[]:[["","请先连接账号"]]),...Object.keys(providers).map(key=>[key,providers[key]+(isConnected(key)?"":"（未连接）"),!isConnected(key)])]);
+  $("provider").value=provider;$("provider").disabled=!provider;
+  // Only the Codex model list comes from the account and can be refreshed.
+  const model=$("model"),refresh=$("refresh-models"),updating=provider==="codex"&&!!snapshot.modelsBusy,models=provider?modelsOf(provider):[];
+  refresh.hidden=provider==="claude";refresh.disabled=provider!=="codex"||!!snapshot.authBusy||updating;
+  refresh.title=snapshot.modelsMessage||"刷新模型列表";refresh.setAttribute("aria-busy",String(updating));
+  options(model,updating?[["","更新中"]]:!provider?[["","请先连接账号"]]:models.length?models.map(m=>[m.id,m.label||m.id]):[["","暂无模型，请刷新"]]);
+  if(!updating&&models.length){model.value=chosen[provider]||(provider==="claude"&&snapshot.claude.defaultModel)||"";if(!model.value)model.selectedIndex=0;chosen[provider]=model.value}
+  model.disabled=!provider||updating;$("save-settings").disabled=updating;
   if(!dirty){for(const [id,key] of toggles)$(id).checked=snapshot.config[key];$("local-voice").value=String(snapshot.config.localVoice??0)}
   renderVoice();
   requestAnimationFrame(()=>{const dialog=$("settings-dialog"),layout=document.querySelector(".settings-layout"),style=getComputedStyle(dialog);const height=Math.ceil(layout.getBoundingClientRect().height+parseFloat(style.paddingTop)+parseFloat(style.paddingBottom)+2);if(height>dialog.clientHeight)send("settings-height",{height})});
  }
- window.touchdict={applyState(value){snapshot=value;render()},openSettings(){dirty=false;accountHovered=false;render();$("settings-dialog").focus({preventScroll:true})},settingsSaved(){dirty=false;send("close")},notice(message){$("auth-badge").title=message}};
+ window.touchdict={applyState(value){snapshot=value;render()},openSettings(){dirty=false;hovered="";render();$("settings-dialog").focus({preventScroll:true})},settingsSaved(){dirty=false;send("close")},notice(message){$("codex-badge").title=message}};
  $("settings-dialog").show();$("settings-dialog").focus({preventScroll:true});$("settings-dialog").addEventListener("change",()=>dirty=true);
  $("cancel-settings").onclick=()=>send("close");
  $("local-speech-enabled").addEventListener("change",renderVoice);
@@ -62,8 +69,12 @@
  // The existing Windows three-finger gesture is configured to emit left Alt.
  $("gesture-enabled").onchange=()=>{$("alt-enabled").checked=$("gesture-enabled").checked};
  $("alt-enabled").onchange=()=>{$("gesture-enabled").checked=$("alt-enabled").checked};
- $("auth-badge").onmouseenter=()=>{accountHovered=true;accountLabel()};$("auth-badge").onmouseleave=()=>{accountHovered=false;accountLabel()};
- $("auth-badge").onclick=()=>{if(snapshot&&!snapshot.authBusy)send(snapshot.auth?.connected?"disconnect":"authorize")};$("refresh-models").onclick=()=>{if(!snapshot||snapshot.modelsBusy)return;selectedModel=$("model").value;snapshot.modelsBusy=true;render();send("refresh-models")};
+ for(const key in providers){const badge=$(key+"-badge");badge.onmouseenter=()=>{hovered=key;if(snapshot)renderAccount(key)};badge.onmouseleave=()=>{hovered="";if(snapshot)renderAccount(key)}}
+ $("codex-badge").onclick=()=>{if(snapshot&&!snapshot.authBusy)send(isConnected("codex")?"disconnect":"authorize")};
+ $("claude-badge").onclick=()=>{if(snapshot&&!snapshot.claude?.busy)send(isConnected("claude")?"disconnect-claude":snapshot.claude?.loggedOut?"login-claude":"connect-claude")};
+ $("provider").onchange=()=>{dirty=true;provider=$("provider").value;render()};
+ $("model").onchange=()=>{dirty=true;chosen[provider]=$("model").value};
+ $("refresh-models").onclick=()=>{if(!snapshot||snapshot.modelsBusy)return;snapshot.modelsBusy=true;render();send("refresh-models")};
  $("save-settings").onclick=()=>{if(!snapshot)return;const config={...snapshot.config,model:$("model").value,localVoice:Number($("local-voice").value)};for(const [id,key] of toggles)config[key]=$(id).checked;send("save-settings",{config})};
  document.addEventListener("keydown",event=>{if(event.key==="Escape")send("close")});document.addEventListener("contextmenu",event=>event.preventDefault());send("ready");
 })();

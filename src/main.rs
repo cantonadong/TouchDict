@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod auth;
 mod bubble;
+mod claude;
 mod desktop;
 mod diagnostics;
 mod local_tts;

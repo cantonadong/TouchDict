@@ -3,9 +3,13 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-src 'none'">
 <title>TouchDict 设置</title><!-- STYLE --></head><body>
 <dialog id="settings-dialog" tabindex="-1"><div class="settings-layout">
- <main><section><h2>OpenAI 账号</h2><div class="settings-box account-box">
-  <div class="account-row"><span id="account-name"></span><button id="auth-badge" class="account-action">连接</button></div>
-  <div class="model-row"><label for="model">模型</label><button id="refresh-models" aria-label="刷新模型列表">↻</button><select id="model"><option value="">请先连接账号</option></select></div>
+ <main><section><h2>账号</h2><div class="settings-box account-box">
+  <div class="account-row"><div class="account-info"><b>Codex</b><span id="codex-info"></span></div><button id="codex-badge" class="account-action">连接</button></div>
+  <div class="account-row"><div class="account-info"><b>Claude</b><span id="claude-info"></span></div><button id="claude-badge" class="account-action">连接</button></div>
+  <div class="models">
+   <div class="model-row"><label for="provider">服务商</label><select id="provider"><option value="">请先连接账号</option></select></div>
+   <div class="model-row"><label for="model">模型</label><button id="refresh-models" aria-label="刷新模型列表">↻</button><select id="model"><option value="">请先连接账号</option></select></div>
+  </div>
  </div></section>
  <section><h2>查询设置</h2><div class="settings-box query-box">
   <label class="toggle-row"><span>三指点按</span><input id="gesture-enabled" type="checkbox" role="switch" checked></label>
