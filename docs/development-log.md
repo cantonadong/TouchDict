@@ -1,6 +1,6 @@
 # TouchDict 开发日志
 
-## 2026-12-24 新增 Claude 查词
+## 2026-12-24 发布 1.10：新增 Claude 查词
 
 - 需求：Codex 经常受限，增加 Claude 作为另一个服务商；设置页先选服务商，再选模型，不自动切换。
 - 实现（`src/claude.rs`）：后台调用本机 Claude Code（`claude -p`），使用它自己的登录，TouchDict 不读取也不保存凭据。禁用工具、自定义配置和会话保存；移除环境里的 `ANTHROPIC_API_KEY`，避免走 API 计费。
