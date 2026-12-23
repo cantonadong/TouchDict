@@ -8,16 +8,11 @@ $outputPath = Join-Path $artifactDir 'TouchDict.exe'
 $toolchain = 'stable-x86_64-pc-windows-msvc'
 if (!(Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     $toolchain = 'stable-x86_64-pc-windows-gnu'
-    $llvmRoot = Join-Path $env:TEMP 'touchdict-rust-toolchain'
-    $llvmBin = Get-ChildItem -LiteralPath $llvmRoot -Directory -ErrorAction SilentlyContinue |
-        Sort-Object Name -Descending |
-        ForEach-Object { Join-Path $_.FullName 'bin' } |
-        Where-Object { Test-Path -LiteralPath (Join-Path $_ 'x86_64-w64-mingw32-gcc.exe') } |
-        Select-Object -First 1
-    if (!$llvmBin -and !(Get-Command x86_64-w64-mingw32-gcc.exe -ErrorAction SilentlyContinue)) {
-        throw 'Install MSVC Build Tools or LLVM/MinGW, or run tools/setup-rust-toolchain.ps1 first.'
+    $llvmBin = if ($env:LLVM_MINGW_BIN) { $env:LLVM_MINGW_BIN } else { 'D:\Program\llvm-mingw\bin' }
+    if (!(Test-Path -LiteralPath (Join-Path $llvmBin 'x86_64-w64-mingw32-gcc.exe'))) {
+        throw "llvm-mingw not found at $llvmBin (set LLVM_MINGW_BIN)."
     }
-    if ($llvmBin) { $env:PATH = $llvmBin + ';' + $env:PATH }
+    $env:PATH = $llvmBin + ';' + $env:PATH
     $env:CC = 'x86_64-w64-mingw32-gcc'
     $env:AR = 'llvm-ar'
     $rustRoot = (& rustc "+$toolchain" --print sysroot).Trim()
