@@ -3,11 +3,11 @@ use crate::{
     claude,
     model::{Answer, Definition, Selection},
     native,
-    pages::{self, Page},
     query::Backend,
     selection,
     speech::Speech,
     storage::{Config, History, MainWindowSize},
+    ui::{Kind, Page, gfx::Gfx},
 };
 use anyhow::Result;
 use serde::Serialize;
@@ -29,7 +29,6 @@ use tray_icon::{
     MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
 };
-use wry::{NewWindowResponse, WebView, WebViewBuilder};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scope {
@@ -38,7 +37,7 @@ enum Scope {
     Settings,
 }
 enum AppEvent {
-    Ipc(Scope, String),
+    Ipc(Scope, Value),
     Menu(String),
     Open,
     Trigger(String),
@@ -82,8 +81,7 @@ impl Default for State {
 }
 struct View {
     window: Window,
-    web: WebView,
-    ready: bool,
+    page: Page,
     state: State,
     pinned: bool,
     request: u64,
@@ -151,9 +149,10 @@ pub fn run(instance: native::Instance) -> Result<()> {
     let backend = Arc::new(Backend::new(auth)?);
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
-    let main = make_view(&event_loop, &proxy, Scope::Main)?;
-    let popup = make_view(&event_loop, &proxy, Scope::Popup)?;
-    let settings = make_view(&event_loop, &proxy, Scope::Settings)?;
+    let gfx = Gfx::new()?;
+    let main = make_view(&event_loop, &proxy, Scope::Main, &gfx)?;
+    let popup = make_view(&event_loop, &proxy, Scope::Popup, &gfx)?;
+    let settings = make_view(&event_loop, &proxy, Scope::Settings, &gfx)?;
     let tray = make_tray(&proxy)?;
     let p = proxy.clone();
     let bubble = crate::bubble::Bubble::new(move || {
@@ -226,6 +225,7 @@ pub fn run(instance: native::Instance) -> Result<()> {
     };
     app.apply_preferences();
     app.refresh_tray();
+    app.render();
     let _ = native::sync_startup(app.config.startup_enabled);
     if !std::env::args().any(|a| a == "--background") {
         app.main.window.set_visible(true);
@@ -434,12 +434,13 @@ pub fn run(instance: native::Instance) -> Result<()> {
                 window_id,
                 event: WindowEvent::Focused(true),
                 ..
-            } if window_id == app.main.window.id() => {
-                let _ = app.main.web.focus();
-                let _ = app
-                    .main
-                    .web
-                    .evaluate_script("window.touchdict?.focusSearch()");
+            } => {
+                // Windows gives the focus to the frame; the page inside needs it.
+                if window_id == app.main.window.id() {
+                    app.main.page.focus_search();
+                } else if window_id == app.settings.window.id() {
+                    app.settings.page.focus();
+                }
             }
             Event::WindowEvent {
                 window_id,
@@ -485,22 +486,6 @@ pub fn run(instance: native::Instance) -> Result<()> {
             }
             Event::WindowEvent {
                 window_id,
-                event: WindowEvent::ScaleFactorChanged { scale_factor, .. },
-                ..
-            } => {
-                let view = if window_id == app.main.window.id() {
-                    Some(&app.main)
-                } else if window_id == app.popup.window.id() {
-                    Some(&app.popup)
-                } else {
-                    Some(&app.settings)
-                };
-                if let Some(view) = view {
-                    let _ = view.web.zoom(1.0 / scale_factor);
-                }
-            }
-            Event::WindowEvent {
-                window_id,
                 event: WindowEvent::Resized(size),
                 ..
             } => {
@@ -511,10 +496,7 @@ pub fn run(instance: native::Instance) -> Result<()> {
                 } else {
                     &app.popup
                 };
-                let _ = view.web.set_bounds(wry::Rect {
-                    position: wry::dpi::PhysicalPosition::new(0, 0).into(),
-                    size: wry::dpi::PhysicalSize::new(size.width, size.height).into(),
-                });
+                view.page.resize(size.width, size.height);
                 if window_id == app.popup.window.id() && app.popup_visible {
                     app.fit_popup_to_screen();
                 }
@@ -546,6 +528,7 @@ fn make_view(
     loop_: &tao::event_loop::EventLoop<AppEvent>,
     proxy: &EventLoopProxy<AppEvent>,
     scope: Scope,
+    gfx: &std::rc::Rc<Gfx>,
 ) -> Result<View> {
     let popup = scope == Scope::Popup;
     let size = match scope {
@@ -584,36 +567,21 @@ fn make_view(
     }
     let window = builder.build(loop_)?;
     let p = proxy.clone();
-    let html = pages::html(match scope {
-        Scope::Main => Page::Main,
-        Scope::Popup => Page::Popup,
-        Scope::Settings => Page::Settings,
-    });
-    let data_dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
-        .join("TouchDict")
-        .join("WebView2");
-    std::fs::create_dir_all(&data_dir)?;
-    let mut web_context = wry::WebContext::new(Some(data_dir));
-    let web = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_html(html)
-        .with_initialization_script("window.addEventListener('error',e=>window.ipc.postMessage(JSON.stringify({action:'diagnostic',text:'JS error: '+e.message})));document.addEventListener('DOMContentLoaded',()=>window.ipc.postMessage(JSON.stringify({action:'diagnostic',text:'DOM ready: '+document.body.children.length})));" )
-        .with_ipc_handler(move |request| {
-            let body = request.body();
-            if body.len() < 1_048_576 {
-                let _ = p.send_event(AppEvent::Ipc(scope, body.clone()));
-            }
-        })
-        .with_navigation_handler(move|url| { let allow=url=="about:blank"||url.starts_with("about:blank#")||url.starts_with("data:text/html;charset=utf-8;base64,");crate::diagnostics::record(&format!("{scope:?} navigation allowed={allow}"));allow })
-        .with_on_page_load_handler(move|event,url|{let phase=match event{wry::PageLoadEvent::Started=>"started",wry::PageLoadEvent::Finished=>"finished"};crate::diagnostics::record(&format!("{scope:?} page load {phase} uri={url:?}"))})
-        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-        .build(&window)?;
-    // Preserve the original screen-pixel layout on high-DPI monitors.
-    // WebView2 otherwise multiplies CSS pixels by the Windows scale factor.
-    web.zoom(1.0 / window.scale_factor())?;
+    let kind = match scope {
+        Scope::Main => Kind::Main,
+        Scope::Popup => Kind::Popup,
+        Scope::Settings => Kind::Settings,
+    };
+    let inner = window.inner_size();
+    let page = {
+        use tao::platform::windows::WindowExtWindows;
+        Page::new(window.hwnd(), kind, gfx.clone(), inner.width, inner.height, move |action| {
+            let _ = p.send_event(AppEvent::Ipc(scope, action));
+        })?
+    };
     Ok(View {
         window,
-        web,
-        ready: false,
+        page,
         state: State::default(),
         pinned: false,
         request: 0,
@@ -787,37 +755,30 @@ impl App {
             (Scope::Popup, &self.popup),
             (Scope::Settings, &self.settings),
         ] {
-            if view.ready {
-                let mut snapshot = if scope == Scope::Settings {
-                    self.settings_snapshot()
-                } else {
-                    let s = &view.state;
-                    let kind = match s.kind.as_str() {
-                        "loading" => 1,
-                        "success" => 2,
-                        "error" => 4,
-                        "suggestions" => 5,
-                        "no_result" => 6,
-                        _ => 3,
-                    };
-                    json!({"state":{"Kind":kind,"Selection":s.selection,"Context":selection::clean_text(&s.context),"Definition":s.definition,"Message":s.message,"CanRetry":true,"Suggestions":s.suggestions},"input":view.input,"inputRevision":view.input_revision,"currentQuery":s.selection,"selectedKey":self.selected_key,"termSize":self.config.term_font_size,"contentSize":self.config.content_font_size,"pinned":view.pinned})
+            let mut snapshot = if scope == Scope::Settings {
+                self.settings_snapshot()
+            } else {
+                let s = &view.state;
+                let kind = match s.kind.as_str() {
+                    "loading" => 1,
+                    "success" => 2,
+                    "error" => 4,
+                    "suggestions" => 5,
+                    "no_result" => 6,
+                    _ => 3,
                 };
-                let send_history = scope == Scope::Main && self.history_dirty;
-                if send_history {
-                    snapshot["history"] = Value::Array(self.history.entries.iter().rev().map(|e| {
-                        json!({"Key":e.key,"Query":e.query,"Definition":{
-                            "term":e.definition.term,"partOfSpeech":e.definition.part_of_speech,
-                            "meaningZh":e.definition.meaning_zh
-                        }})
-                    }).collect());
-                }
-                let sent = view
-                    .web
-                    .evaluate_script(&format!("window.touchdict.applyState({snapshot})"));
-                if send_history && sent.is_ok() {
-                    self.history_dirty = false;
-                }
+                json!({"state":{"Kind":kind,"Selection":s.selection,"Context":selection::clean_text(&s.context),"Definition":s.definition,"Message":s.message,"Suggestions":s.suggestions},"input":view.input,"inputRevision":view.input_revision,"currentQuery":s.selection,"selectedKey":self.selected_key,"termSize":self.config.term_font_size,"contentSize":self.config.content_font_size,"pinned":view.pinned})
+            };
+            if scope == Scope::Main && self.history_dirty {
+                self.history_dirty = false;
+                snapshot["history"] = Value::Array(self.history.entries.iter().rev().map(|e| {
+                    json!({"Key":e.key,"Query":e.query,"Definition":{
+                        "term":e.definition.term,"partOfSpeech":e.definition.part_of_speech,
+                        "meaningZh":e.definition.meaning_zh
+                    }})
+                }).collect());
             }
+            view.page.apply(snapshot);
         }
     }
     fn settings_snapshot(&self) -> Value {
@@ -825,38 +786,22 @@ impl App {
     }
     /// Refreshes only the settings window, e.g. when the offline voice loads.
     fn render_settings(&self) {
-        if self.settings.ready {
-            let _ = self.settings.web.evaluate_script(&format!(
-                "window.touchdict.applyState({})",
-                self.settings_snapshot()
-            ));
-        }
+        self.settings.page.apply(self.settings_snapshot());
     }
     fn notice(&self, scope: Scope, message: &str) {
-        let _ = self
-            .view(scope)
-            .web
-            .evaluate_script(&format!("window.touchdict.notice({})", json!(message)));
+        self.view(scope).page.notice(message);
     }
     fn show_main(&mut self, settings: bool) {
         if settings {
             self.fit_settings_to_screen(0);
             self.settings.window.set_visible(true);
             self.settings.window.set_focus();
-            if self.settings.ready {
-                let _ = self
-                    .settings
-                    .web
-                    .evaluate_script("window.touchdict.openSettings()");
-            }
+            self.settings.page.open_settings();
             return;
         }
         self.main.window.set_visible(true);
         self.main.window.set_focus();
-        let _ = self
-            .main
-            .web
-            .evaluate_script("window.touchdict.focusSearch()");
+        self.main.page.focus_search();
     }
     fn show_popup(&mut self, point: native::Point) {
         self.popup_trigger = Some(point);
@@ -989,6 +934,7 @@ impl App {
             self.hide_popup();
         } else {
             self.view(scope).window.set_visible(false);
+            self.view(scope).page.release();
         }
         let view = self.view_mut(scope);
         view.pinned = false;
@@ -1002,6 +948,7 @@ impl App {
         self.popup.window.set_focusable(false);
         self.popup.request += 1;
         self.popup.window.set_visible(false);
+        self.popup.page.release();
         self.speech.stop();
     }
     fn apply_preferences(&self) {
@@ -1300,24 +1247,9 @@ impl App {
             }
         }
     }
-    fn ipc(&mut self, scope: Scope, body: &str, flow: &mut ControlFlow) -> Result<()> {
-        let v: Value = serde_json::from_str(body)?;
+    fn ipc(&mut self, scope: Scope, v: &Value, flow: &mut ControlFlow) -> Result<()> {
         let action = v["action"].as_str().unwrap_or_default();
         match action {
-            "ready" => {
-                crate::diagnostics::record(&format!("{scope:?} frontend ready"));
-                if scope == Scope::Main {
-                    self.history_dirty = true;
-                }
-                self.view_mut(scope).ready = true;
-                self.render();
-            }
-            "diagnostic" => {
-                crate::diagnostics::record(&format!(
-                    "{scope:?} {}",
-                    v["text"].as_str().unwrap_or_default()
-                ));
-            }
             "lookup" | "retry" => {
                 let text = v["text"]
                     .as_str()
@@ -1369,13 +1301,10 @@ impl App {
             "edit" => {
                 self.popup.window.set_focusable(true);
                 self.popup.window.set_focus();
-                let _ = self
-                    .popup
-                    .web
-                    .evaluate_script("window.touchdict.beginEdit()");
+                self.popup.page.begin_edit();
             }
             "edit-cancel" => {
-                let _ = self.popup.web.evaluate_script("window.touchdict.endEdit()");
+                self.popup.page.end_edit();
             }
             "settings-height" => {
                 if scope == Scope::Settings {
@@ -1547,10 +1476,7 @@ impl App {
                 self.apply_preferences();
                 self.refresh_tray();
                 self.render();
-                let _ = self
-                    .settings
-                    .web
-                    .evaluate_script("window.touchdict.settingsSaved()");
+                self.settings.page.settings_saved();
                 self.notice(scope, "设置已保存");
             }
             "zoom" => {

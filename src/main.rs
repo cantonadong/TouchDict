@@ -7,24 +7,14 @@ mod diagnostics;
 mod local_tts;
 mod model;
 mod native;
-mod pages;
 mod query;
 mod selection;
 mod speech;
 mod storage;
 mod tts_download;
+mod ui;
 
 fn main() {
-    // Configure the installed runtime before any worker threads exist.
-    let runtime = std::path::Path::new(
-        r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\153.0.4234.32",
-    );
-    if runtime.join("msedgewebview2.exe").is_file() {
-        unsafe {
-            std::env::set_var("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", runtime);
-        }
-        diagnostics::record(&format!("system WebView2 runtime={}", runtime.display()));
-    }
     diagnostics::record("process entry");
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|a| a == "--capture") {

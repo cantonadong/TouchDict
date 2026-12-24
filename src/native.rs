@@ -228,12 +228,14 @@ impl Drop for Instance {
         }
     }
 }
+/// Set when building a trial copy, which runs beside the installed one and leaves autostart alone.
+const TRIAL: Option<&str> = option_env!("TOUCHDICT_TRIAL");
 pub fn single_instance() -> Result<Option<Instance>> {
     unsafe {
         let h = CreateMutexW(
             std::ptr::null(),
             0,
-            wide("Local\\TouchDict.SingleInstance").as_ptr(),
+            wide(&format!("Local\\TouchDict.SingleInstance{}", TRIAL.unwrap_or_default())).as_ptr(),
         );
         if h == 0 {
             return Err(std::io::Error::last_os_error().into());
@@ -604,6 +606,9 @@ pub fn start_hooks(
 }
 
 pub fn sync_startup(enabled: bool) -> Result<()> {
+    if TRIAL.is_some() {
+        return Ok(());
+    }
     use windows::{Win32::System::Registry::*, core::w};
     unsafe {
         let mut key = HKEY::default();

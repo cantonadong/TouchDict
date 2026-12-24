@@ -36,12 +36,6 @@ try {
     if (!$Debug) { $cargoArguments += '--release'; $profile = 'release' }
     & cargo @cargoArguments
     if ($LASTEXITCODE -ne 0) { throw 'Rust build failed.' }
-    $importReader = Get-Command llvm-readobj.exe -ErrorAction SilentlyContinue
-    if ($importReader) {
-        $imports = & $importReader.Source --coff-imports (Join-Path $projectRoot "target/$profile/TouchDict.exe")
-        if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect EXE dependencies.' }
-        if ($imports -match 'Name: WebView2Loader') { throw 'EXE still requires an external WebView2Loader.dll.' }
-    }
     # Only replace the user's runnable EXE once compilation has succeeded.
     Get-Process -Name 'TouchDict' -ErrorAction SilentlyContinue | Stop-Process -Force
     New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null
