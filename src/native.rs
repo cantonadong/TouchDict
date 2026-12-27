@@ -305,9 +305,33 @@ pub fn foreground_pid() -> u32 {
         pid
     }
 }
+/// What was on the clipboard before it was borrowed for reading a selection.
+enum Clip {
+    Text(String),
+    Files(Vec<std::path::PathBuf>),
+    Image(arboard::ImageData<'static>),
+}
+impl Clip {
+    fn take(clip: &mut arboard::Clipboard) -> Option<Self> {
+        if let Ok(text) = clip.get_text() {
+            return Some(Self::Text(text));
+        }
+        if let Ok(files) = clip.get().file_list() {
+            return Some(Self::Files(files));
+        }
+        clip.get_image().ok().map(Self::Image)
+    }
+    fn restore(self, clip: &mut arboard::Clipboard) {
+        let _ = match self {
+            Self::Text(text) => clip.set_text(text),
+            Self::Files(files) => clip.set().file_list(&files),
+            Self::Image(image) => clip.set_image(image),
+        };
+    }
+}
 pub fn copy_selected() -> Result<String> {
     let mut clip = arboard::Clipboard::new()?;
-    let old = clip.get_text().ok();
+    let old = Clip::take(&mut clip);
     let before = unsafe { GetClipboardSequenceNumber() };
     let until = Instant::now() + Duration::from_millis(650);
     while Instant::now() < until {
@@ -336,10 +360,10 @@ pub fn copy_selected() -> Result<String> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    if let Some(old) = old {
-        if answer.is_some() {
-            let _ = clip.set_text(old);
-        }
+    if let Some(old) = old
+        && answer.is_some()
+    {
+        old.restore(&mut clip);
     }
     answer.ok_or_else(|| anyhow!("未读取到选中的英文，请先选择文本或使用鼠标悬停查词"))
 }
@@ -362,6 +386,21 @@ pub fn select_word_in_chromium(point: Point) -> bool {
     true
 }
 const REPLAY: usize = 0x54444354;
+/// Marks the Alt press of `bring_forward`.
+const FOCUS_ALT: usize = REPLAY + 1;
+/// Gives a window the keyboard. When Windows refuses, a simulated Alt press earns the right.
+/// tao does the same with a plain Alt, which the key hook took for a lookup.
+pub fn bring_forward(window: isize) {
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::SetForegroundWindow};
+    let window = HWND(window as _);
+    unsafe {
+        if !SetForegroundWindow(window).as_bool() {
+            keybd_event(0xa4, 0x38, 1, FOCUS_ALT);
+            keybd_event(0xa4, 0x38, 3, FOCUS_ALT);
+            let _ = SetForegroundWindow(window);
+        }
+    }
+}
 pub static LISTENING: AtomicBool = AtomicBool::new(true);
 pub static ALT_ENABLED: AtomicBool = AtomicBool::new(true);
 pub static HOTKEY_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -478,6 +517,10 @@ thread_local! {static ALT_STATE:std::cell::RefCell<AltState>=std::cell::RefCell:
 unsafe extern "system" fn key_hook(code: i32, wp: usize, lp: isize) -> isize {
     if code >= 0 {
         let k = unsafe { &*(lp as *const Keyboard) };
+        if k.extra == FOCUS_ALT {
+            // Not for other programs either: a lone Alt opens their menus.
+            return 1;
+        }
         if k.extra != REPLAY {
             let alt = k.vk == 0xa4 || k.vk == 0x12;
             let down = wp == 0x100 || wp == 0x104;
@@ -639,4 +682,43 @@ pub fn sync_startup(enabled: bool) -> Result<()> {
         result?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn CreateWindowStationW(name: *const u16, flags: u32, access: u32, security: *const c_void) -> isize;
+        fn SetProcessWindowStation(station: isize) -> i32;
+    }
+
+    /// Run alone, in a window station of its own so the user's clipboard is not touched:
+    /// cargo test clipboard -- --ignored
+    #[test]
+    #[ignore]
+    fn clipboard_comes_back() {
+        unsafe {
+            let station = CreateWindowStationW(std::ptr::null(), 0, 0x1000_0000, std::ptr::null());
+            assert!(station != 0 && SetProcessWindowStation(station) != 0);
+        }
+        let mut clip = arboard::Clipboard::new().unwrap();
+        let borrow = |clip: &mut arboard::Clipboard| {
+            let old = Clip::take(clip).unwrap();
+            clip.set_text("borrowed").unwrap();
+            old.restore(clip);
+        };
+        let image = arboard::ImageData { width: 2, height: 1, bytes: vec![255, 0, 0, 255, 0, 0, 255, 255].into() };
+        clip.set_image(image.clone()).unwrap();
+        borrow(&mut clip);
+        assert_eq!(clip.get_image().unwrap().bytes, image.bytes);
+        let file = std::env::current_exe().unwrap();
+        clip.set().file_list(&[&file]).unwrap();
+        borrow(&mut clip);
+        assert_eq!(clip.get().file_list().unwrap().len(), 1);
+        clip.set_text("mine").unwrap();
+        borrow(&mut clip);
+        assert_eq!(clip.get_text().unwrap(), "mine");
+    }
 }

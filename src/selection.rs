@@ -59,6 +59,65 @@ pub fn clean_text(text: &str) -> String {
         .join(" ")
 }
 
+const SOFT_HYPHEN: char = '\u{ad}';
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '\'' | '’')
+}
+fn word_start(text: &str, end: usize) -> usize {
+    text[..end].trim_end_matches(is_word_char).len()
+}
+fn word_end(text: &str, start: usize) -> usize {
+    text.len() - text[start..].trim_start_matches(is_word_char).len()
+}
+/// Chromium's UIA text includes the hyphens that automatic hyphenation draws at line
+/// ends ("plum-meted"), while the text element's name keeps the original "plummeted".
+/// Returns the byte ranges of such hyphens; ones written in `source` are left alone.
+fn break_hyphens(text: &str, source: &str) -> Vec<(usize, usize)> {
+    let source = source.replace(SOFT_HYPHEN, "");
+    text.char_indices()
+        .filter(|(_, c)| matches!(c, '-' | '\u{2010}' | &SOFT_HYPHEN))
+        .map(|(at, c)| (at, at + c.len_utf8()))
+        .filter(|&(at, after)| {
+            let left = &text[word_start(text, at)..at];
+            let right = &text[after..word_end(text, after)];
+            !left.is_empty()
+                && !right.is_empty()
+                && (text[at..].starts_with(SOFT_HYPHEN)
+                    || (source.contains(&format!("{left}{right}"))
+                        && !source.contains(&format!("{left}{}{right}", &text[at..after]))))
+        })
+        .collect()
+}
+fn has_hyphen(text: &str) -> bool {
+    text.contains(['-', '\u{2010}', SOFT_HYPHEN])
+}
+fn join_breaks(text: &str, source: &str) -> String {
+    let mut joined = String::with_capacity(text.len());
+    let mut from = 0;
+    for (at, after) in break_hyphens(text, source) {
+        joined.push_str(&text[from..at]);
+        from = after;
+    }
+    joined.push_str(&text[from..]);
+    joined
+}
+/// Grow a hovered word (or the hyphen itself) over line-break hyphens to the whole word.
+fn whole_word(text: &str, start: usize, end: usize, source: &str) -> (usize, usize) {
+    let (mut left, mut right) = (start, end);
+    let breaks = break_hyphens(text, source);
+    for &(at, after) in &breaks {
+        if at == right || (at, after) == (start, end) {
+            right = word_end(text, after);
+        }
+    }
+    for &(at, after) in breaks.iter().rev() {
+        if after == left || (at, after) == (start, end) {
+            left = word_start(text, at);
+        }
+    }
+    (left, right)
+}
+
 // Byte offsets come from the UIA range, so repeated words keep their own sentence.
 fn enclosing_sentence(text: &str, start: usize, end: usize) -> String {
     let mut left = 0;
@@ -222,12 +281,14 @@ pub fn capture_in_process(source: &str, point: Point) -> Result<Selection> {
     if source == "speak" || source == "probe" {
         // Read the whole selection, including Chinese passages, for text-to-speech.
         // A probe only checks for a selection and must never touch the clipboard.
-        let (text, bounds) = match read_uia(point, false, SPEAK_LIMIT) {
-            Ok(s) => (s.text, s.bounds),
-            Err(e) if source == "probe" => return Err(e),
-            Err(_) => (crate::native::copy_selected()?, None),
+        let found = match read_uia(point, source) {
+            Err(_) if source == "speak" => Selection {
+                text: crate::native::copy_selected()?,
+                ..Default::default()
+            },
+            found => found?,
         };
-        let text: String = clean_text(&text)
+        let text: String = clean_text(&found.text)
             .chars()
             .take(SPEAK_LIMIT as usize)
             .collect();
@@ -237,12 +298,12 @@ pub fn capture_in_process(source: &str, point: Point) -> Result<Selection> {
         );
         return Ok(Selection {
             text,
-            bounds,
+            context: clean_text(&found.context),
+            bounds: found.bounds,
             source: source.into(),
-            ..Default::default()
         });
     }
-    let passive = read_uia(point, source == "alt", 300);
+    let passive = read_uia(point, source);
     let mut selected = match passive {
         Ok(s) => s,
         Err(_) if source != "alt" => Selection {
@@ -311,121 +372,188 @@ fn read_mdnote(point: Point) -> Result<Option<Selection>> {
     Ok(Some(selection))
 }
 const SPEAK_LIMIT: i32 = 2000;
-fn read_uia(point: Point, hover: bool, limit: i32) -> Result<Selection> {
-    let speak = limit == SPEAK_LIMIT;
+const LOOKUP_LIMIT: i32 = 300;
+/// Reads the text for `source`: what is selected or, for "alt", the word under the pointer.
+fn read_uia(point: Point, source: &str) -> Result<Selection> {
+    let hover = source == "alt";
+    // Read aloud (and probed) selections may be long and need not be English.
+    let any_text = matches!(source, "speak" | "probe");
+    let limit = if any_text { SPEAK_LIMIT } else { LOOKUP_LIMIT };
+    let at = POINT { x: point.x, y: point.y };
     unsafe {
         let automation: IUIAutomation =
             CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
         let walker = automation.ControlViewWalker()?;
-        let mut element = if hover {
-            automation.ElementFromPoint(POINT {
-                x: point.x,
-                y: point.y,
-            })?
-        } else {
-            automation.GetFocusedElement().or_else(|_| {
-                automation.ElementFromPoint(POINT {
-                    x: point.x,
-                    y: point.y,
-                })
-            })?
-        };
-        for _ in 0..10 {
-            if let Ok(pattern) =
-                element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-            {
-                let selected = pattern
-                    .GetSelection()
-                    .ok()
-                    .and_then(|ranges| {
-                        if ranges.Length().ok()? > 0 {
-                            ranges.GetElement(0).ok()
-                        } else {
-                            None
-                        }
-                    })
-                    .filter(|range| {
-                        range
-                            .GetText(limit)
-                            .is_ok_and(|text| !text.to_string().trim().is_empty())
-                    });
-                let range = if let Some(selected) = selected {
-                    selected
-                } else if hover {
-                    let Ok(range) = pattern.RangeFromPoint(POINT {
-                        x: point.x,
-                        y: point.y,
-                    }) else {
-                        element = walker.GetParentElement(&element)?;
-                        continue;
-                    };
-                    if range.ExpandToEnclosingUnit(TextUnit_Word).is_err() {
-                        element = walker.GetParentElement(&element)?;
-                        continue;
-                    }
-                    range
-                } else {
-                    element = walker.GetParentElement(&element)?;
-                    continue;
-                };
-                let text = range.GetText(limit + 1)?.to_string();
-                if speak {
-                    return Ok(Selection {
-                        text,
-                        // The selection's last line, so the lookup button can sit at its end.
-                        bounds: range_rect(&range, true),
-                        ..Default::default()
-                    });
-                }
-                if !text.chars().any(|c| c.is_ascii_alphabetic()) {
-                    element = walker.GetParentElement(&element)?;
-                    continue;
-                };
-                let bounds = range_bounds(&range);
-                if hover {
-                    if let Some(b) = bounds {
-                        if point.x < b[0] - 8
-                            || point.x > b[2] + 8
-                            || point.y < b[1] - 8
-                            || point.y > b[3] + 8
-                        {
-                            element = walker.GetParentElement(&element)?;
-                            continue;
-                        }
-                    }
-                }
-                let paragraph = range.Clone()?;
-                let context = if paragraph.ExpandToEnclosingUnit(TextUnit_Paragraph).is_ok() {
-                    let prefix = paragraph.Clone()?;
-                    prefix.MoveEndpointByRange(
-                        TextPatternRangeEndpoint_End,
-                        &range,
-                        TextPatternRangeEndpoint_Start,
-                    )?;
-                    let start = prefix.GetText(-1)?.to_string().len();
-                    let selected_len = range.GetText(-1)?.to_string().len();
-                    let full = paragraph.GetText(-1)?.to_string();
-                    if start + selected_len <= full.len()
-                        && full.is_char_boundary(start)
-                        && full.is_char_boundary(start + selected_len)
-                    {
-                        enclosing_sentence(&full, start, start + selected_len)
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    String::new()
-                };
-                return Ok(Selection {
-                    text: clean_text(&text),
-                    context,
-                    bounds,
-                    ..Default::default()
-                });
+        // Focus says where the selection is; without text there, look under the pointer.
+        for pointed in [false, true] {
+            if hover && !pointed {
+                continue;
             }
-            element = walker.GetParentElement(&element)?;
+            let mut next = if pointed {
+                automation.ElementFromPoint(at)
+            } else {
+                automation.GetFocusedElement()
+            };
+            for _ in 0..10 {
+                // Past the topmost element there is no parent.
+                let Ok(element) = next else { break };
+                if let Some(found) = read_element(&automation, &element, at, source, limit, pointed) {
+                    return Ok(found);
+                }
+                next = walker.GetParentElement(&element);
+            }
         }
         bail!("当前应用没有可读取的文本")
+    }
+}
+/// Nothing when this element has no suitable text; its parents may.
+fn read_element(automation: &IUIAutomation, element: &IUIAutomationElement, at: POINT, source: &str, limit: i32, pointed: bool) -> Option<Selection> {
+    let hover = source == "alt";
+    unsafe {
+        let pattern: IUIAutomationTextPattern = element.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+        let near = |range: &IUIAutomationTextRange| {
+            let lines = range_lines(range);
+            lines.is_empty()
+                || lines.iter().any(|b| {
+                    at.x >= b[0] - 8 && at.x <= b[2] + 8 && at.y >= b[1] - 8 && at.y <= b[3] + 8
+                })
+        };
+        let selected = (|| {
+            let ranges = pattern.GetSelection().ok()?;
+            (ranges.Length().ok()? > 0).then(|| ranges.GetElement(0).ok())?
+        })()
+        .filter(|range| {
+            range.GetText(limit).is_ok_and(|text| !text.to_string().trim().is_empty())
+                // A selection elsewhere on the page is not what the pointer asks for.
+                && (!pointed || near(range))
+        });
+        let from_point = selected.is_none();
+        let range = match selected {
+            Some(range) => range,
+            None if hover => {
+                let range = pattern.RangeFromPoint(at).ok()?;
+                range.ExpandToEnclosingUnit(TextUnit_Word).ok()?;
+                near(&range).then_some(range)?
+            }
+            None => return None,
+        };
+        let mut text = range.GetText(limit + 1).ok()?.to_string();
+        // Costs several calls into the other process: read only for hyphenated text.
+        let original = std::cell::LazyCell::new(|| source_text(&range));
+        let join = |text: &str| {
+            if has_hyphen(text) { join_breaks(text, &original) } else { text.to_string() }
+        };
+        let lines = range_lines(&range);
+        if matches!(source, "speak" | "probe") {
+            text = join(&text);
+            // The sentence helps to look the selection up; nobody looks up long passages.
+            let wanted = source == "speak" && text.chars().count() <= LOOKUP_LIMIT as usize;
+            let context = wanted.then(|| surroundings(&range)).flatten().map(|(full, start, end)| {
+                join_nearby(automation, &range, join(&enclosing_sentence(&full, start, end)))
+            });
+            return Some(Selection {
+                text,
+                context: context.unwrap_or_default(),
+                // The selection's last line, so the lookup button can sit at its end.
+                bounds: lines.last().copied(),
+                ..Default::default()
+            });
+        }
+        let english = |text: &str| text.chars().any(|c| c.is_ascii_alphabetic());
+        if !english(&text) && !(from_point && matches!(text.trim(), "-" | "\u{2010}" | "\u{ad}")) {
+            return None;
+        }
+        let mut context = String::new();
+        if let Some((full, start, end)) = surroundings(&range) {
+            context = join_nearby(automation, &range, join(&enclosing_sentence(&full, start, end)));
+            if from_point && has_hyphen(&full) {
+                let end = start + full[start..end].trim_end().len();
+                let (left, right) = whole_word(&full, start, end, &original);
+                text = full[left..right].to_string();
+            }
+        }
+        // A hyphen that belongs to the text itself, not to a line break, is no word.
+        english(&text).then(|| Selection {
+            text: clean_text(&join(&text)),
+            context,
+            bounds: lines.first().copied(),
+            ..Default::default()
+        })
+    }
+}
+/// The paragraph around a range, and where the range lies in it in bytes.
+fn surroundings(range: &IUIAutomationTextRange) -> Option<(String, usize, usize)> {
+    unsafe {
+        let paragraph = range.Clone().ok()?;
+        paragraph.ExpandToEnclosingUnit(TextUnit_Paragraph).ok()?;
+        let prefix = paragraph.Clone().ok()?;
+        prefix
+            .MoveEndpointByRange(TextPatternRangeEndpoint_End, range, TextPatternRangeEndpoint_Start)
+            .ok()?;
+        let start = prefix.GetText(-1).ok()?.to_string().len();
+        let end = start + range.GetText(-1).ok()?.to_string().len();
+        let full = paragraph.GetText(-1).ok()?.to_string();
+        full.get(start..end)?;
+        Some((full, start, end))
+    }
+}
+/// Joins line-break hyphens in the parts of a sentence that other elements hold,
+/// such as the text around a link.
+fn join_nearby(automation: &IUIAutomation, range: &IUIAutomationTextRange, sentence: String) -> String {
+    if !has_hyphen(&sentence) {
+        return sentence;
+    }
+    let names = || -> windows::core::Result<String> {
+        unsafe {
+            let paragraph = range.Clone()?;
+            paragraph.ExpandToEnclosingUnit(TextUnit_Paragraph)?;
+            let element = paragraph.GetEnclosingElement()?;
+            // Without an element of its own the paragraph's texts cannot be told apart.
+            if element.CurrentControlType()? == UIA_DocumentControlTypeId {
+                return Ok(String::new());
+            }
+            let texts = automation.CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &windows::Win32::System::Variant::VARIANT::from(UIA_TextControlTypeId.0),
+            )?;
+            let request = automation.CreateCacheRequest()?;
+            request.AddProperty(UIA_NamePropertyId)?;
+            let found = element.FindAllBuildCache(TreeScope_Subtree, &texts, &request)?;
+            let mut names = String::new();
+            for i in 0..found.Length()? {
+                names.push_str(&found.GetElement(i)?.CachedName()?.to_string());
+                names.push('\n');
+            }
+            Ok(names)
+        }
+    };
+    join_breaks(&sentence, &names().unwrap_or_default())
+}/// The original text of the elements holding the range's first and last characters.
+/// Only text leaves count: a container's name is itself assembled from drawn lines.
+fn source_text(range: &IUIAutomationTextRange) -> String {
+    let leaf = |last: bool| -> windows::core::Result<String> {
+        unsafe {
+            let (fixed, moving, step) = if last {
+                (TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, -1)
+            } else {
+                (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End, 1)
+            };
+            let edge = range.Clone()?;
+            edge.MoveEndpointByRange(moving, range, fixed)?;
+            edge.MoveEndpointByUnit(moving, TextUnit_Character, step)?;
+            let element = edge.GetEnclosingElement()?;
+            if element.CurrentControlType()? != UIA_TextControlTypeId {
+                return Ok(String::new());
+            }
+            Ok(element.CurrentName()?.to_string())
+        }
+    };
+    let first = leaf(false).unwrap_or_default();
+    let last = leaf(true).unwrap_or_default();
+    if first == last {
+        first
+    } else {
+        format!("{first}\n{last}")
     }
 }
 #[link(name = "oleaut32")]
@@ -436,42 +564,62 @@ unsafe extern "system" {
     fn SafeArrayGetLBound(array: *mut c_void, dimension: u32, lower: *mut i32) -> i32;
     fn SafeArrayDestroy(array: *mut c_void) -> i32;
 }
-fn range_bounds(range: &IUIAutomationTextRange) -> Option<[i32; 4]> {
-    range_rect(range, false)
-}
-/// One of the range's line rectangles as [left, top, right, bottom]: the first,
-/// or with `last` the final line's.
-fn range_rect(range: &IUIAutomationTextRange, last: bool) -> Option<[i32; 4]> {
+/// The range's line rectangles as [left, top, right, bottom].
+fn range_lines(range: &IUIAutomationTextRange) -> Vec<[i32; 4]> {
+    let mut lines = vec![];
     unsafe {
-        let array = range.GetBoundingRectangles().ok()? as *mut c_void;
+        let Ok(array) = range.GetBoundingRectangles() else { return lines };
+        let array = array as *mut c_void;
         if array.is_null() {
-            return None;
-        };
-        let mut lower = 0;
-        let mut upper = 0;
-        let mut data = std::ptr::null_mut();
-        let mut bounds = None;
+            return lines;
+        }
+        let (mut lower, mut upper, mut data) = (0, 0, std::ptr::null_mut());
         if SafeArrayGetLBound(array, 1, &mut lower) >= 0
             && SafeArrayGetUBound(array, 1, &mut upper) >= 0
             && upper - lower >= 3
             && SafeArrayAccessData(array, &mut data) >= 0
         {
             if !data.is_null() {
-                let lines = (upper - lower + 1) as usize / 4;
-                let first = if last { (lines.max(1) - 1) * 4 } else { 0 };
-                let b = std::slice::from_raw_parts((data as *const f64).add(first), 4);
-                if b.iter().all(|x| x.is_finite()) && b[2] > 0.0 && b[3] > 0.0 {
-                    bounds = Some([
-                        b[0] as i32,
-                        b[1] as i32,
-                        (b[0] + b[2]) as i32,
-                        (b[1] + b[3]) as i32,
-                    ]);
+                let values = std::slice::from_raw_parts(data as *const f64, (upper - lower + 1) as usize);
+                for b in values.chunks_exact(4) {
+                    if b.iter().all(|x| x.is_finite()) && b[2] > 0.0 && b[3] > 0.0 {
+                        lines.push([b[0], b[1], b[0] + b[2], b[1] + b[3]].map(|v| v as i32));
+                    }
                 }
             }
             SafeArrayUnaccessData(array);
         }
         SafeArrayDestroy(array);
-        bounds
+    }
+    lines
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joins_only_line_break_hyphens() {
+        let source = "a long-term plan had plummeted as users left";
+        let text = "a long-term plan had plum-meted as users left";
+        assert_eq!(join_breaks(text, source), source);
+        assert_eq!(join_breaks("plum\u{ad}meted", ""), "plummeted");
+        assert_eq!(join_breaks("plum-meted", ""), "plum-meted");
+    }
+
+    #[test]
+    fn grows_either_half_to_the_whole_word() {
+        let source = "a long-term plan had plummeted as";
+        let text = "a long-term plan had plum-meted as";
+        let grown = |part: &str| {
+            let start = text.find(part).unwrap();
+            let (left, right) = whole_word(text, start, start + part.len(), source);
+            &text[left..right]
+        };
+        assert_eq!(grown("plum"), "plum-meted");
+        assert_eq!(grown("meted"), "plum-meted");
+        assert_eq!(grown("long"), "long");
+        assert_eq!(grown("had"), "had");
+        let at = text.rfind('-').unwrap();
+        assert_eq!(whole_word(text, at, at + 1, source), (at - 4, at + 6));
     }
 }

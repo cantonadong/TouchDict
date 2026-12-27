@@ -1,7 +1,7 @@
 use crate::{
     auth::SharedAuth,
     claude,
-    model::{self, Answer, Selection},
+    model::{self, Answer, Definition, Selection, Turn},
     storage::Config,
 };
 use anyhow::{Context, Result, bail};
@@ -29,6 +29,18 @@ impl Backend {
             None => self.lookup_once(c, s, None),
         }
     }
+    /// Answers the last of `turns`, a question about a shown result.
+    pub fn follow_up(&self, c: &Config, context: &str, d: &Definition, turns: &[Turn]) -> Result<String> {
+        let input = model::follow_up(context, d, turns);
+        let answer = match c.model.strip_prefix("claude:") {
+            Some(name) => claude::ask(name, model::FOLLOW_UP, &input)?,
+            None => self.codex(c, model::FOLLOW_UP, &input)?,
+        };
+        // The page shows plain text; emphasis marks slip in now and then.
+        let answer = answer.replace("**", "").trim().to_string();
+        anyhow::ensure!(!answer.is_empty(), "未返回内容，请重试");
+        Ok(answer)
+    }
     fn lookup_claude(name: &str, s: &Selection) -> Result<Answer> {
         let raw = claude::ask(name, model::INSTRUCTIONS, &input(s, None))?;
         model::parse_answer(&raw, s).or_else(|error| {
@@ -38,6 +50,21 @@ impl Backend {
         })
     }
     fn lookup_once(&self, c: &Config, s: &Selection, correction: Option<&str>) -> Result<Answer> {
+        let output = self.codex(c, model::INSTRUCTIONS, &input(s, correction))?;
+        let answer = model::parse_answer(&output, s);
+        if let Err(error) = &answer {
+            crate::diagnostics::record(&format!(
+                "Dictionary validation failed: {error}; correction={}",
+                correction.is_some()
+            ));
+            if correction.is_none() {
+                return self.lookup_once(c, s, Some(&error.to_string()));
+            }
+        }
+        answer
+    }
+    /// The complete text of one Codex response.
+    fn codex(&self, c: &Config, instructions: &str, input: &str) -> Result<String> {
         let started = Instant::now();
         let name = c
             .model
@@ -50,8 +77,7 @@ impl Backend {
             .map_err(|_| anyhow::anyhow!("授权服务不可用"))?
             .token()?;
         let auth_ms = started.elapsed().as_millis();
-        let input = input(s, correction);
-        let mut body = json!({"model":name,"instructions":model::INSTRUCTIONS,"input":[{"role":"user","content":input}],"store":false,"stream":true});
+        let mut body = json!({"model":name,"instructions":instructions,"input":[{"role":"user","content":input}],"store":false,"stream":true});
         if name == "gpt-5.6-luna" {
             body["reasoning"] = json!({"effort":"low"});
         }
@@ -137,8 +163,7 @@ impl Backend {
                         let reasoning_tokens =
                             &v["response"]["usage"]["output_tokens_details"]["reasoning_tokens"];
                         crate::diagnostics::record(&format!(
-                            "Codex lookup: model={name}, correction={}, auth_ms={auth_ms}, headers_ms={headers_ms}, first_text_ms={first_text_ms:?}, elapsed_ms={elapsed_ms}, reasoning_tokens={reasoning_tokens}",
-                            correction.is_some()
+                            "Codex lookup: model={name}, auth_ms={auth_ms}, headers_ms={headers_ms}, first_text_ms={first_text_ms:?}, elapsed_ms={elapsed_ms}, reasoning_tokens={reasoning_tokens}"
                         ));
                         anyhow::ensure!(v["response"]["status"] == "completed", "Codex 响应未完成");
                         if output.is_empty() {
@@ -151,17 +176,7 @@ impl Backend {
                                 }
                             }
                         }
-                        let answer = model::parse_answer(&output, s);
-                        if let Err(error) = &answer {
-                            crate::diagnostics::record(&format!(
-                                "Dictionary validation failed: {error}; correction={}",
-                                correction.is_some()
-                            ));
-                            if correction.is_none() {
-                                return self.lookup_once(c, s, Some(&error.to_string()));
-                            }
-                        }
-                        return answer;
+                        return Ok(output);
                     }
                     "response.failed" | "response.incomplete" | "error" => {
                         bail!("Codex 查询失败，额度受限或结果不完整，请稍后重试")

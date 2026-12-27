@@ -1,11 +1,11 @@
 fn main() {
-    println!("cargo:rerun-if-changed=cmd/touchdict/TouchDict.exe.manifest");
+    println!("cargo:rerun-if-changed=assets/TouchDict.exe.manifest");
     let mut resource = winresource::WindowsResource::new();
     resource.set("ProductName", "TouchDict");
     resource.set("FileDescription", "TouchDict · 英语学习词典");
     resource.set_icon_with_id("assets/touchdict.ico", "2");
     println!("cargo:rerun-if-changed=assets/touchdict.ico");
-    resource.set_manifest_file("cmd/touchdict/TouchDict.exe.manifest");
+    resource.set_manifest_file("assets/TouchDict.exe.manifest");
     // LLVM's resource compiler can decode narrow UTF-8 strings as ANSI even
     // with code_page(65001). Use an ASCII-only wide literal for this value.
     let resource_path =

@@ -1,7 +1,7 @@
 use crate::{
     auth::Auth,
     claude,
-    model::{Answer, Definition, Selection},
+    model::{Answer, COLUMNS, Definition, Entry, Selection, Turn},
     native,
     query::Backend,
     selection,
@@ -13,6 +13,7 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -48,10 +49,13 @@ enum AppEvent {
     SelectionProbed(u64, native::Point, bool, Option<native::Point>),
     SpeakCaptured(u64, native::Point, Result<Selection, String>),
     Query(Scope, u64, Selection, Option<u64>, Result<Answer, String>),
+    /// The answer to a question of the conversation with this key.
+    Answered(String, usize, Result<String, String>),
     Auth(Value, Result<(), String>, bool),
     Models(Value, Result<(), String>),
     Claude(Result<claude::Status, String>),
-    Export(Result<(), String>),
+    /// What to tell about a finished export; nothing when it was cancelled.
+    Export(Option<String>),
     SpeechStatus,
     /// Speech request started playing (or ended without sound).
     SpeechStarted(u64),
@@ -66,6 +70,15 @@ struct State {
     definition: Definition,
     message: String,
     suggestions: Vec<String>,
+}
+impl State {
+    /// Tells results apart, for their conversations.
+    fn key(&self) -> Option<String> {
+        let d = &self.definition;
+        (self.kind == "success").then(|| {
+            [&self.selection, &self.context, &d.meaning_zh, &d.part_of_speech].map(String::as_str).join("\0")
+        })
+    }
 }
 impl Default for State {
     fn default() -> Self {
@@ -101,6 +114,11 @@ struct App {
     config: Config,
     history: History,
     history_dirty: bool,
+    exporting: bool,
+    /// Follow-up questions by result, kept only until the app exits.
+    chats: HashMap<String, Vec<Turn>>,
+    /// The conversation shown instead of its result.
+    chat: Option<String>,
     backend: Arc<Backend>,
     proxy: EventLoopProxy<AppEvent>,
     speech: Speech,
@@ -148,6 +166,10 @@ pub fn run(instance: native::Instance) -> Result<()> {
     let auth = Arc::new(Mutex::new(auth));
     let backend = Arc::new(Backend::new(auth)?);
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
+    // tao registers for raw keyboard input, which nothing here uses. With it, Windows seems
+    // to skip low-level keyboard hooks while our window is in front, so other programs
+    // (voice input on right Alt) would not hear their keys.
+    event_loop.set_device_event_filter(tao::event_loop::DeviceEventFilter::Always);
     let proxy = event_loop.create_proxy();
     let gfx = Gfx::new()?;
     let main = make_view(&event_loop, &proxy, Scope::Main, &gfx)?;
@@ -196,6 +218,9 @@ pub fn run(instance: native::Instance) -> Result<()> {
         config,
         history,
         history_dirty: true,
+        exporting: false,
+        chats: HashMap::new(),
+        chat: None,
         backend,
         proxy,
         speech,
@@ -228,8 +253,7 @@ pub fn run(instance: native::Instance) -> Result<()> {
     app.render();
     let _ = native::sync_startup(app.config.startup_enabled);
     if !std::env::args().any(|a| a == "--background") {
-        app.main.window.set_visible(true);
-        app.main.window.set_focus();
+        app.show_main(false);
     }
     event_loop.run(move |event, _, flow| {
         *flow = if app.popup_visible && !app.popup.pinned {
@@ -369,6 +393,12 @@ pub fn run(instance: native::Instance) -> Result<()> {
                     app.finish_query(Scope::Main, s, None, result)
                 }
             }
+            Event::UserEvent(AppEvent::Answered(key, index, result)) => {
+                if let Some(turn) = app.chats.get_mut(&key).and_then(|c| c.get_mut(index)) {
+                    turn.answer = Some(result);
+                    app.render();
+                }
+            }
             Event::UserEvent(AppEvent::Models(models, result)) => {
                 app.models_busy = false;
                 app.models_message = match result {
@@ -402,7 +432,7 @@ pub fn run(instance: native::Instance) -> Result<()> {
                     Err(e) => e,
                 };
                 if previous_model != app.config.model {
-                    app.reset_results();
+                    app.drop_pending();
                     if let Err(e) = app.config.save() {
                         app.notice(Scope::Main, &e.to_string());
                     }
@@ -424,12 +454,13 @@ pub fn run(instance: native::Instance) -> Result<()> {
                 };
                 app.render();
             }
-            Event::UserEvent(AppEvent::Export(result)) => app.notice(
-                Scope::Main,
-                &result
-                    .map(|_| "查词记录已导出".into())
-                    .unwrap_or_else(|e| e),
-            ),
+            Event::UserEvent(AppEvent::Export(message)) => {
+                app.exporting = false;
+                app.render();
+                if let Some(message) = message {
+                    app.notice(Scope::Main, &message);
+                }
+            }
             Event::WindowEvent {
                 window_id,
                 event: WindowEvent::Focused(true),
@@ -589,6 +620,13 @@ fn make_view(
         input_revision: 0,
     })
 }
+fn bring_forward(window: &Window) {
+    use tao::platform::windows::WindowExtWindows;
+    if window.is_minimized() {
+        window.set_minimized(false);
+    }
+    native::bring_forward(window.hwnd());
+}
 /// Models of every connected provider as (id, label), Codex first.
 fn available_models(auth: &Value, claude_enabled: bool) -> Vec<(String, String)> {
     let mut models: Vec<(String, String)> = auth["models"]
@@ -683,12 +721,15 @@ impl App {
     fn models(&self) -> Vec<(String, String)> {
         available_models(&self.auth_status, self.config.claude_enabled)
     }
-    /// Drops shown results and pending queries after the model changed.
-    fn reset_results(&mut self) {
-        self.main.request += 1;
-        self.popup.request += 1;
-        self.main.state = State::default();
-        self.popup.state = State::default();
+    /// After the model changed: drops pending lookups, whose pages would stay loading.
+    /// Shown results and conversations stay.
+    fn drop_pending(&mut self) {
+        for view in [&mut self.main, &mut self.popup] {
+            if view.state.kind == "loading" {
+                view.request += 1;
+                view.state = State::default();
+            }
+        }
     }
     fn set_claude_enabled(&mut self, enabled: bool) {
         let old = self.config.clone();
@@ -698,7 +739,7 @@ impl App {
             self.config = old;
             self.notice(Scope::Settings, &e.to_string());
         } else if old.model != self.config.model {
-            self.reset_results();
+            self.drop_pending();
         }
         self.refresh_tray();
     }
@@ -750,14 +791,15 @@ impl App {
         }
     }
     fn render(&mut self) {
+        // Another result took the place of the one being discussed.
+        if self.chat.is_some() && self.chat != self.main.state.key() {
+            self.chat = None;
+        }
         for (scope, view) in [
             (Scope::Main, &self.main),
             (Scope::Popup, &self.popup),
-            (Scope::Settings, &self.settings),
         ] {
-            let mut snapshot = if scope == Scope::Settings {
-                self.settings_snapshot()
-            } else {
+            let mut snapshot = {
                 let s = &view.state;
                 let kind = match s.kind.as_str() {
                     "loading" => 1,
@@ -767,12 +809,19 @@ impl App {
                     "no_result" => 6,
                     _ => 3,
                 };
-                json!({"state":{"Kind":kind,"Selection":s.selection,"Context":selection::clean_text(&s.context),"Definition":s.definition,"Message":s.message,"Suggestions":s.suggestions},"input":view.input,"inputRevision":view.input_revision,"currentQuery":s.selection,"selectedKey":self.selected_key,"termSize":self.config.term_font_size,"contentSize":self.config.content_font_size,"pinned":view.pinned})
+                json!({"state":{"Kind":kind,"Selection":s.selection,"Context":selection::clean_text(&s.context),"Definition":s.definition,"Message":s.message,"Suggestions":s.suggestions},"input":view.input,"inputRevision":view.input_revision,"currentQuery":s.selection,"selectedKey":self.selected_key,"termSize":self.config.term_font_size,"contentSize":self.config.content_font_size,"pinned":view.pinned,"exporting":self.exporting})
             };
+            if scope == Scope::Main && let Some(key) = &self.chat {
+                snapshot["chat"] = self.chats.get(key).into_iter().flatten().map(|t| match &t.answer {
+                    None => json!({"q":t.question}),
+                    Some(Ok(answer)) => json!({"q":t.question,"a":answer}),
+                    Some(Err(error)) => json!({"q":t.question,"e":error}),
+                }).collect();
+            }
             if scope == Scope::Main && self.history_dirty {
                 self.history_dirty = false;
                 snapshot["history"] = Value::Array(self.history.entries.iter().rev().map(|e| {
-                    json!({"Key":e.key,"Query":e.query,"Definition":{
+                    json!({"Key":e.key,"Query":e.query,"At":e.last_queried_at,"Definition":{
                         "term":e.definition.term,"partOfSpeech":e.definition.part_of_speech,
                         "meaningZh":e.definition.meaning_zh
                     }})
@@ -780,13 +829,16 @@ impl App {
             }
             view.page.apply(snapshot);
         }
+        self.render_settings();
     }
     fn settings_snapshot(&self) -> Value {
         json!({"config":self.config,"auth":self.auth_status,"authBusy":self.auth_busy,"authMessage":self.auth_message,"modelsBusy":self.models_busy,"modelsMessage":self.models_message,"claude":{"connected":self.config.claude_enabled,"busy":self.claude_busy,"message":self.claude_message,"loggedOut":self.claude_logged_out,"defaultModel":format!("claude:{}",claude::DEFAULT_MODEL),"models":available_models(&Value::Null,true).into_iter().map(|(id,label)|json!({"id":id,"label":label})).collect::<Vec<_>>()},"localSpeech":self.speech.local_status(),"voicePack":{"path":crate::local_tts::dir(),"installed":crate::local_tts::installed(),"status":self.voice_pack.lock().unwrap().clone()}})
     }
-    /// Refreshes only the settings window, e.g. when the offline voice loads.
+    /// Refreshes the settings window. Hidden, it needs nothing: `show_main` refreshes it.
     fn render_settings(&self) {
-        self.settings.page.apply(self.settings_snapshot());
+        if self.settings.window.is_visible() {
+            self.settings.page.apply(self.settings_snapshot());
+        }
     }
     fn notice(&self, scope: Scope, message: &str) {
         self.view(scope).page.notice(message);
@@ -795,12 +847,13 @@ impl App {
         if settings {
             self.fit_settings_to_screen(0);
             self.settings.window.set_visible(true);
-            self.settings.window.set_focus();
+            self.render_settings();
+            bring_forward(&self.settings.window);
             self.settings.page.open_settings();
             return;
         }
         self.main.window.set_visible(true);
-        self.main.window.set_focus();
+        bring_forward(&self.main.window);
         self.main.page.focus_search();
     }
     fn show_popup(&mut self, point: native::Point) {
@@ -969,7 +1022,6 @@ impl App {
         };
         match signal {
             native::MouseSignal::Down(point) => {
-
                 if !bubble.contains(point) {
                     bubble.hide();
                 }
@@ -1238,7 +1290,7 @@ impl App {
                             self.config.model = old;
                             self.notice(Scope::Main, &e.to_string());
                         } else {
-                            self.reset_results();
+                            self.drop_pending();
                         }
                         self.refresh_tray();
                         self.render();
@@ -1300,7 +1352,7 @@ impl App {
             }
             "edit" => {
                 self.popup.window.set_focusable(true);
-                self.popup.window.set_focus();
+                bring_forward(&self.popup.window);
                 self.popup.page.begin_edit();
             }
             "edit-cancel" => {
@@ -1377,6 +1429,25 @@ impl App {
                     self.notice(scope, "例句已复制");
                 }
             }
+            "chat-open" => {
+                self.chat = self.main.state.key();
+                self.render();
+                self.main.page.focus();
+            }
+            "chat-close" => {
+                self.chat = None;
+                self.render();
+                self.main.page.focus();
+            }
+            "ask" => self.ask(v["text"].as_str()),
+            "ask-retry" => self.ask(None),
+            "copy-result" => {
+                let state = &self.view(scope).state;
+                if state.kind == "success" {
+                    arboard::Clipboard::new()?.set_text(self.result_row(state))?;
+                    self.notice(scope, "查询内容已复制");
+                }
+            }
             "history-select" => {
                 if let Some(e) = self
                     .history
@@ -1385,6 +1456,7 @@ impl App {
                     .find(|e| Some(e.key.as_str()) == v["key"].as_str())
                 {
                     self.main.request += 1;
+                    self.chat = None;
                     self.selected_key = e.key.clone();
                     self.main.input = e.query.clone();
                     self.main.input_revision += 1;
@@ -1433,14 +1505,15 @@ impl App {
                 self.render();
                 self.notice(scope, "查词记录已清空");
             }
-            "history-export" => self.export(),
+            "history-export" => self.export(v["days"].as_u64())?,
             "authorize" => self.authorize()?,
             "cancel-auth" => {
                 if let Some(cancel) = &self.auth_cancel {
                     cancel.store(true, Ordering::Relaxed)
                 }
             }
-            "refresh-models" | "disconnect" => self.account_action(action),
+            "refresh-models" => self.refresh_models(),
+            "disconnect" => self.disconnect(),
             "connect-claude" => self.connect_claude(false),
             "login-claude" => self.connect_claude(true),
             "disconnect-claude" => {
@@ -1467,8 +1540,7 @@ impl App {
                     return Err(e);
                 }
                 if c.model != self.config.model {
-                    self.main.request += 1;
-                    self.popup.request += 1;
+                    self.drop_pending();
                 }
                 self.config = c;
                 self.speech
@@ -1532,96 +1604,118 @@ impl App {
         });
         Ok(())
     }
-    fn account_action(&mut self, action: &str) {
-        if action == "refresh-models" {
-            if self.models_busy || self.auth_busy {
-                return;
-            }
-            self.models_busy = true;
-            self.models_message.clear();
-            self.render();
-            let auth = self.backend.auth.clone();
-            let proxy = self.proxy.clone();
-            thread::spawn(move || {
-                let mut auth = auth.lock().unwrap();
-                let result = auth.refresh_models().map_err(|error| error.to_string());
-                let models = auth.status()["models"].clone();
-                let _ = proxy.send_event(AppEvent::Models(models, result));
-            });
+    fn refresh_models(&mut self) {
+        if self.models_busy || self.auth_busy {
             return;
         }
+        self.models_busy = true;
+        self.models_message.clear();
+        self.render();
+        let auth = self.backend.auth.clone();
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let mut auth = auth.lock().unwrap();
+            let result = auth.refresh_models().map_err(|error| error.to_string());
+            let models = auth.status()["models"].clone();
+            let _ = proxy.send_event(AppEvent::Models(models, result));
+        });
+    }
+    fn disconnect(&mut self) {
         if self.auth_busy {
             return;
         };
         self.auth_busy = true;
-        self.auth_message = if action == "disconnect" {
-            "正在断开连接…"
-        } else {
-            "正在刷新模型列表…"
-        }
-        .into();
+        self.auth_message = "正在断开连接…".into();
         self.render();
         let auth = self.backend.auth.clone();
         let p = self.proxy.clone();
-        let disconnect = action == "disconnect";
         thread::spawn(move || {
             let mut auth = auth.lock().unwrap();
-            let result = if disconnect {
-                auth.disconnect()
-            } else {
-                auth.refresh_models()
-            }
-            .map_err(|e| e.to_string());
+            let result = auth.disconnect().map_err(|e| e.to_string());
             let status = auth.status();
-            let _ = p.send_event(AppEvent::Auth(status, result, !disconnect));
+            let _ = p.send_event(AppEvent::Auth(status, result, false));
         });
     }
-    fn export(&self) {
-        let entries = self.history.entries.clone();
+    /// Exports everything, or what was looked up in the last `days` calendar days.
+    fn export(&mut self, days: Option<u64>) -> Result<()> {
+        if self.exporting {
+            return Ok(());
+        }
+        let from = days.map(crate::dates::start_of).transpose()?.unwrap_or(0);
+        let entries: Vec<_> = self
+            .history
+            .entries
+            .iter()
+            .rev()
+            .filter(|e| e.last_queried_at >= from)
+            .cloned()
+            .collect();
+        anyhow::ensure!(!entries.is_empty(), "这段时间没有查词记录");
+        let (name, file) = match days {
+            None => ("全部", "TouchDict.csv"),
+            Some(1) => ("今天", "TouchDict-今天.csv"),
+            Some(_) => ("近 7 天", "TouchDict-近7天.csv"),
+        };
+        self.exporting = true;
+        self.render();
         let p = self.proxy.clone();
         thread::spawn(move || {
-            let Some(path) = rfd::FileDialog::new()
-                .set_title("导出查词记录")
-                .set_file_name("TouchDict.csv")
+            let path = rfd::FileDialog::new()
+                .set_title(format!("导出查词记录（{name}）"))
+                .set_file_name(file)
                 .add_filter("CSV", &["csv"])
-                .save_file()
-            else {
-                return;
-            };
-            let quote = |s: &str| {
-                let value = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
-                    format!("'{s}")
-                } else {
-                    s.into()
-                };
-                format!("\"{}\"", value.replace('"', "\"\""))
-            };
-            let mut csv =
-                "\u{feff}查询,词性,音标,释义,理解与用法,英文例句,中文例句,原句,查询次数\r\n"
-                    .to_string();
-            for e in entries.iter().rev() {
-                let d = &e.definition;
-                csv.push_str(
-                    &[
-                        &e.query,
-                        &d.part_of_speech,
-                        &d.phonetic,
-                        &d.meaning_zh,
-                        &d.learning_zh,
-                        &d.example_en,
-                        &d.example_zh,
-                        &e.context,
-                        &e.count.to_string(),
-                    ]
-                    .iter()
-                    .map(|s| quote(s))
-                    .collect::<Vec<_>>()
-                    .join(","),
-                );
-                csv.push_str("\r\n");
-            }
-            let result = std::fs::write(path, csv).map_err(|e| format!("导出失败：{e}"));
-            let _ = p.send_event(AppEvent::Export(result));
+                .save_file();
+            let message = path.map(|path| {
+                let mut csv = format!("\u{feff}{COLUMNS}\r\n");
+                for entry in &entries {
+                    csv.push_str(&entry.csv_row());
+                    csv.push_str("\r\n");
+                }
+                match std::fs::write(path, csv) {
+                    Ok(()) => format!("已导出{name} {} 条记录", entries.len()),
+                    Err(e) => format!("导出失败：{e}"),
+                }
+            });
+            let _ = p.send_event(AppEvent::Export(message));
         });
+        Ok(())
+    }
+    /// Sends a question about the shown result, or the last failed one again.
+    fn ask(&mut self, question: Option<&str>) {
+        let Some(key) = self.chat.clone() else { return };
+        let turns = self.chats.entry(key.clone()).or_default();
+        if turns.last().is_some_and(|t| t.answer.is_none()) {
+            return;
+        }
+        match question.map(str::trim) {
+            Some("") => return,
+            Some(text) => turns.push(Turn { question: text.into(), answer: None }),
+            None => match turns.last_mut() {
+                Some(turn) if matches!(turn.answer, Some(Err(_))) => turn.answer = None,
+                _ => return,
+            },
+        }
+        let (index, turns) = (turns.len() - 1, turns.clone());
+        let (backend, config, p) = (self.backend.clone(), self.config.clone(), self.proxy.clone());
+        let State { context, definition, .. } = self.main.state.clone();
+        thread::spawn(move || {
+            let result = backend.follow_up(&config, &context, &definition, &turns).map_err(|e| e.to_string());
+            let _ = p.send_event(AppEvent::Answered(key, index, result));
+        });
+        self.render();
+        self.main.page.focus();
+    }
+    /// The shown result as one row with the columns of the export.
+    fn result_row(&self, state: &State) -> String {
+        let d = &state.definition;
+        let saved = self.history.entries.iter().find(|e| e.is(&state.selection, &state.context, d));
+        Entry {
+            query: state.selection.clone(),
+            context: state.context.clone(),
+            definition: d.clone(),
+            count: saved.map_or(1, |e| e.count),
+            ..Default::default()
+        }
+        .copied_row()
     }
 }

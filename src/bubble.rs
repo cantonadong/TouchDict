@@ -61,7 +61,6 @@ pub fn highlight_corner(point: Point) -> Option<Point> {
     let (left, top) = (point.x - LEFT, point.y - UP);
     let (width, height) = (LEFT + RIGHT, UP + DOWN);
     let pixels = physical(|| unsafe { grab(left, top, width, height) })?;
-    save_debug_bitmap(&pixels, width, height, point.x - left, point.y - top);
     let at = |x: i32, y: i32| -> Option<[u8; 3]> {
         let (px, py) = (x - left, y - top);
         if px < 0 || py < 0 || px >= width || py >= height {
@@ -127,37 +126,6 @@ pub fn highlight_corner(point: Point) -> Option<Point> {
         x: right + 1,
         y: bottom + 1,
     })
-}
-
-/// Temporary placement diagnostics: keeps the last scanned strip (with the gesture
-/// point marked red) as %LOCALAPPDATA%\TouchDict\highlight-debug.bmp.
-fn save_debug_bitmap(pixels: &[u8], width: i32, height: i32, mark_x: i32, mark_y: i32) {
-    let Some(root) = std::env::var_os("LOCALAPPDATA") else {
-        return;
-    };
-    let mut data = pixels.to_vec();
-    for (dx, dy) in (-3..=3).map(|d| (d, 0)).chain((-3..=3).map(|d| (0, d))) {
-        let (x, y) = (mark_x + dx, mark_y + dy);
-        if x >= 0 && y >= 0 && x < width && y < height {
-            let i = ((y * width + x) * 4) as usize;
-            data[i..i + 3].copy_from_slice(&[0, 0, 255]);
-        }
-    }
-    let size = 54 + data.len() as u32;
-    let mut file = Vec::with_capacity(size as usize);
-    file.extend_from_slice(b"BM");
-    file.extend_from_slice(&size.to_le_bytes());
-    file.extend_from_slice(&0u32.to_le_bytes());
-    file.extend_from_slice(&54u32.to_le_bytes());
-    file.extend_from_slice(&40u32.to_le_bytes());
-    file.extend_from_slice(&width.to_le_bytes());
-    file.extend_from_slice(&(-height).to_le_bytes());
-    file.extend_from_slice(&1u16.to_le_bytes());
-    file.extend_from_slice(&32u16.to_le_bytes());
-    file.extend_from_slice(&[0u8; 24]);
-    file.extend_from_slice(&data);
-    let path = std::path::PathBuf::from(root).join("TouchDict").join("highlight-debug.bmp");
-    let _ = std::fs::write(path, file);
 }
 
 /// Copies a screen rectangle (physical pixels) as top-down BGRA.
@@ -332,7 +300,6 @@ impl Bubble {
         if !self.visible() {
             return;
         }
-
         crate::native::BUBBLE_VISIBLE.store(false, std::sync::atomic::Ordering::Relaxed);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), HIDE_TIMER);
@@ -367,9 +334,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 return LRESULT(0);
             }
-
             WM_LBUTTONUP => {
-
                 if BUSY.get() {
                     return LRESULT(0);
                 }

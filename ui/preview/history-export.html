@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>预览 · 导出与复制（模拟数据）</title>
+<style>
+/* 尺寸和颜色取自 src/ui/view.rs，主窗口 1000 x 720，正文字号 15 */
+*{box-sizing:border-box}
+body{margin:0;background:#dfe6f0;font:400 15px/1.33 "Segoe UI","Microsoft YaHei UI",sans-serif;color:#12213a}
+button{font:inherit;cursor:pointer}
+.states{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;padding:12px;background:#26364a}
+.states button{border:1px solid #52647c;border-radius:7px;background:none;color:#dfe7f2;padding:5px 12px;font-size:13px}
+.states button[aria-pressed=true]{background:#fff;color:#26364a}
+#app{position:relative;width:1000px;height:720px;margin:20px auto 0;background:#f7f9fc;overflow:hidden}
+.bar{position:absolute;left:16px;top:16px;width:968px;height:44px;border:2px solid #2f6bff;border-radius:10px;background:#fff;box-shadow:0 6px 24px #6c8ab81f;padding:10px 14px}
+.bar b{position:absolute;right:5px;top:4px;width:76px;height:32px;border-radius:8px;background:#2f6bff;color:#fff;text-align:center;line-height:32px;font-weight:600}
+.panel{position:absolute;top:76px;height:628px;border:1px solid #dce5f2;border-radius:16px;background:#fff;box-shadow:0 6px 24px #6c8ab81f;padding:16px;display:flex;flex-direction:column}
+#side{left:16px;width:317px}#result{left:349px;width:635px}
+.list,.body{flex:1;overflow:hidden}
+.row{height:46px;margin-bottom:4px;border-radius:10px;padding:0 13px;display:flex;align-items:center;gap:8px;white-space:nowrap;overflow:hidden;color:#6f7f99}
+.row:hover{background:#f1f5fc}.row.on{background:#eaf1ff}
+.row b{font-weight:600;color:#4f607b}.row.on b{color:#2f6bff}
+.tag{background:#eaf1ff;color:#2f6bff;border-radius:6px;padding:2px 7px;font-weight:500}.row.on .tag{background:#fff}
+.none{text-align:center;color:#a0adbf;padding-top:24px}
+.foot{position:relative;border-top:1px solid #e8edf5;padding-top:10px;height:43px;display:flex;gap:10px;flex:none}
+.btn{height:32px;border:1px solid #dce5f2;border-radius:8px;background:#fff;color:#31415c;font-weight:600;padding:0 10px;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap}
+.btn:hover:enabled{background:#f3f7ff;border-color:#b7cdf9;color:#2f6bff}
+.btn:disabled{opacity:.45;cursor:default}
+.btn:focus-visible{outline:2px solid #2f6bff;outline-offset:2px}
+svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+#result .foot{gap:8px}#result .foot .end{margin-left:auto}
+/* 新增：悬浮导出面板。底部 8px 透明区让鼠标能移过去而不消失 */
+#export-wrap{position:relative;flex:1}#export-wrap>.btn,#clear{width:100%}#clear{flex:1}
+#menu{position:absolute;left:0;bottom:32px;padding-bottom:8px;width:190px;display:none}
+#menu>div{background:#fff;border:1px solid #dce5f2;border-radius:12px;box-shadow:0 6px 24px #6c8ab84d;padding:6px;display:grid;gap:4px}
+#export-wrap.can:hover #menu,#export-wrap.can:focus-within #menu{display:block}
+#menu button{height:32px;border:0;border-radius:8px;background:none;color:#31415c;font-weight:600;padding:0 10px;display:flex;justify-content:space-between;align-items:center}
+#menu button:hover:enabled{background:#f3f7ff;color:#2f6bff}
+#menu button:disabled{opacity:.45;cursor:default}
+#menu span{font-weight:400;color:#6f7f99}
+h1{font-size:23px;line-height:1.2;margin:0 0 12px}
+.card{border:1px solid #dce5f2;border-radius:14px;background:#f8fbff;padding:16px;margin-top:12px;line-height:1.6}
+.card h2{font-size:15px;font-weight:600;color:#2f6bff;margin:0 0 12px;line-height:1.4}
+#toast{position:absolute;bottom:105px;left:50%;transform:translateX(-50%);background:#243a5a;color:#fff;border-radius:12px;padding:13px 22px;display:none;max-width:80%}
+#out{width:1000px;margin:16px auto 40px;font-size:13px}
+#out table{border-collapse:collapse;background:#fff;width:100%}#out td,#out th{border:1px solid #c9d4e4;padding:4px 6px;text-align:left;vertical-align:top}#out th{background:#eef3fa;font-weight:600}
+</style></head><body>
+<nav class="states" id="states" aria-label="预览状态"></nav>
+<div id="app">
+ <div class="bar">plummeted<b>查询</b></div>
+ <section class="panel" id="side"><div class="list" id="list"></div>
+  <div class="foot"><div id="export-wrap"><button class="btn" id="export"><svg viewBox="0 0 24 24"><path d="M12 3v12m-4-4 4 4 4-4M4 15v6h16v-6"/></svg><i id="export-label" style="font-style:normal"></i></button>
+   <div id="menu"><div><button id="today">导出今天<span></span></button><button id="week">导出近 7 天<span></span></button></div></div></div>
+   <button class="btn" id="clear"><svg viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></svg>清空</button></div></section>
+ <section class="panel" id="result"><div class="body" id="body"></div>
+  <div class="foot"><button class="btn need">发音</button><button class="btn">固顶</button>
+   <button class="btn need" id="copy"><svg viewBox="0 0 24 24"><path d="M10 8H18A2 2 0 0 1 20 10V18A2 2 0 0 1 18 20H10A2 2 0 0 1 8 18V10A2 2 0 0 1 10 8ZM16 8V4H4v12h4"/></svg>复制</button>
+   <button class="btn end need">重试</button></div></section>
+ <div id="toast" role="status"></div>
+</div>
+<div id="out"></div>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const heads=["词语","词性","意思","数","例句","翻译"];
+const values=["plummeted","vi","骤降，暴跌","2","Sales plummeted after the scandal.","丑闻之后销量骤降。"];
+const words=[["plummeted","vi","骤降，暴跌"],["retention","nu","留存，保留"],["lagging","adj","滞后的"],["cohort","nc","同类群体"],["benchmark","nc","基准"],["tailored","adj","量身定制的"],["surpass","vt","超过"]];
+const states={
+ "正常":{all:37,today:5,week:18},
+ "今天没有记录":{all:37,today:0,week:12},
+ "只有旧记录（无日期）":{all:37,today:0,week:0},
+ "没有历史":{all:0,today:0,week:0},
+ "查询中":{all:37,today:5,week:18,loading:true},
+ "导出中":{all:37,today:5,week:18,busy:true},
+ "导出失败":{all:37,today:5,week:18,fail:true},
+ "历史已满 500 条":{all:500,today:128,week:500}
+};
+let state,timer;
+function toast(text){const t=$("toast");t.textContent=text;t.style.display="block";clearTimeout(timer);timer=setTimeout(()=>t.style.display="none",2800)}
+function run(name,count){toast(state.fail?"导出失败：文件正被其他程序占用":`已导出${name} ${count} 条记录`)}
+function render(){
+ const s=state;$("toast").style.display="none";$("out").replaceChildren();
+ $("list").innerHTML=s.all?words.map(([w,p,m],i)=>`<div class="row${i?"":" on"}"><b>${w}</b><span class="tag">${p}</span>${m}</div>`).join(""):'<div class="none">查过的内容会保存在这里</div>';
+ $("body").innerHTML=!s.all?'<div class="none">在顶部输入英文开始查询</div>':s.loading?'<h1>plummeted</h1><div style="color:#7891bb">正在查询，请稍候…</div>':
+  '<h1>plummeted</h1><span class="tag">vi</span> &nbsp;<span style="color:#7a8aa3">/ˈplʌmɪtɪd/</span>'+[["原句","She was shocked to find retention had plummeted."],["释义",values[2]],["例句",values[4]+"<br>"+values[5]]].map(([h,t])=>`<div class="card"><h2>${h}</h2>${t}</div>`).join("");
+ $("export-label").textContent=s.busy?"导出中…":"导出";
+ $("export").disabled=!s.all||!!s.busy;$("clear").disabled=!s.all;
+ $("export-wrap").classList.toggle("can",!!s.all&&!s.busy);
+ for(const id of ["today","week"]){$(id).disabled=!s[id];$(id).lastChild.textContent=s[id]+" 条"}
+ for(const b of document.querySelectorAll(".need"))b.disabled=!s.all||!!s.loading;
+}
+$("export").onclick=()=>run("全部",state.all);
+$("today").onclick=()=>run("今天",state.today);
+$("week").onclick=()=>run("近 7 天",state.week);
+$("copy").onclick=()=>{toast("查询内容已复制");
+ $("out").innerHTML="<p>粘贴到 Excel 的效果（灰色表头仅供对照，不会被复制）：</p><table><tr>"+heads.map(h=>`<th>${h}</th>`).join("")+"</tr><tr>"+values.map(v=>`<td>${v}</td>`).join("")+"</tr></table>"};
+for(const name of Object.keys(states)){
+ const b=document.createElement("button");b.textContent=name;
+ b.onclick=()=>{state=states[name];render();for(const x of $("states").children)x.setAttribute("aria-pressed",String(x===b))};
+ $("states").append(b);
+}
+$("states").children[Math.max(0,Object.keys(states).indexOf(decodeURIComponent(location.hash.slice(1))))].click();
+if(new URLSearchParams(location.search).has("open"))$("menu").style.display="block";
+</script></body></html>

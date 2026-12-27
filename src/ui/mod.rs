@@ -26,6 +26,10 @@ const EDIT_LEFT: u32 = WM_APP + 1;
 const EDIT_KEY: u32 = WM_APP + 2;
 const OPEN_MENU: u32 = WM_APP + 3;
 const MOUSE_LEAVE: u32 = 0x02A3;
+/// What a text box is for.
+const SEARCH: usize = 0;
+const CARD: usize = 1;
+const ASK: usize = 2;
 const FRAME: usize = 1;
 const TOAST: usize = 2;
 const WHITE_BRUSH_COLOR: COLORREF = COLORREF(0xffffff);
@@ -38,6 +42,9 @@ struct Inner {
     stale: bool,
     edit: HWND,
     edit_font: (f32, i32, HFONT),
+    /// The box for follow-up questions, in the main window only.
+    ask: HWND,
+    ask_font: (f32, i32, HFONT),
     tip: HWND,
     tip_text: Vec<u16>,
     /// Scroll area and distance from the pointer to the top of its thumb while dragging.
@@ -46,6 +53,8 @@ struct Inner {
     tracking: bool,
     height: f32,
     menu: Option<Id>,
+    /// Ctrl+wheel movement not yet used; touchpads send many small steps.
+    zoomed: f32,
 }
 
 struct Choice {
@@ -62,6 +71,7 @@ impl Drop for Inner {
     fn drop(&mut self) {
         unsafe {
             let _ = DeleteObject(self.edit_font.2.into());
+            let _ = DeleteObject(self.ask_font.2.into());
         }
     }
 }
@@ -76,6 +86,12 @@ fn wide(text: &str) -> Vec<u16> {
 }
 fn low(l: LPARAM) -> (f32, f32) {
     (l.0 as i16 as f32, (l.0 >> 16) as i16 as f32)
+}
+/// Where the word before `at` begins.
+fn word_before(text: &[u16], at: usize) -> usize {
+    let space = |u: &u16| char::from_u32(*u as u32).is_some_and(char::is_whitespace);
+    let end = text[..at].iter().rposition(|u| !space(u)).map_or(0, |i| i + 1);
+    text[..end].iter().rposition(space).map_or(0, |i| i + 1)
 }
 fn down(key: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(key.0 as i32) < 0 }
@@ -113,14 +129,17 @@ impl Page {
                 Some(instance.into()),
                 None,
             )?;
-            let edit = if kind == Kind::Settings {
-                HWND::default()
-            } else {
+            let text_box = |role: usize, limit: usize| -> Result<HWND> {
                 let style = WS_CHILD | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
                 let edit = CreateWindowExW(Default::default(), w!("EDIT"), None, style, 0, 0, 10, 10, Some(hwnd), None, Some(instance.into()), None)?;
-                SendMessageW(edit, EM_SETLIMITTEXT, Some(WPARAM(if kind == Kind::Popup { 300 } else { 4000 })), None);
-                let _ = SetWindowSubclass(edit, Some(edit_proc), 1, (kind == Kind::Popup) as usize);
-                edit
+                SendMessageW(edit, EM_SETLIMITTEXT, Some(WPARAM(limit)), None);
+                let _ = SetWindowSubclass(edit, Some(edit_proc), 1, role);
+                Ok(edit)
+            };
+            let (edit, ask) = match kind {
+                Kind::Main => (text_box(SEARCH, 4000)?, text_box(ASK, 1000)?),
+                Kind::Popup => (text_box(CARD, 300)?, HWND::default()),
+                Kind::Settings => Default::default(),
             };
             let tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, None, WS_POPUP | WINDOW_STYLE(TTS_NOPREFIX | TTS_ALWAYSTIP), 0, 0, 0, 0, Some(hwnd), None, Some(instance.into()), None)?;
             let inner = Inner {
@@ -130,6 +149,8 @@ impl Page {
                 stale: true,
                 edit,
                 edit_font: (0.0, 0, HFONT::default()),
+                ask,
+                ask_font: (0.0, 0, HFONT::default()),
                 tip,
                 tip_text: vec![0],
                 thumb: None,
@@ -137,6 +158,7 @@ impl Page {
                 tracking: false,
                 height: 0.0,
                 menu: None,
+                zoomed: 0.0,
             };
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(Box::new(RefCell::new(inner))) as isize);
             let tool = TTTOOLINFOW {
@@ -160,8 +182,12 @@ impl Page {
         let hwnd = self.hwnd;
         self.with(|i| {
             let waiting = i.view.needs_input();
+            let draft = !i.view.question.is_empty();
             if i.view.apply(state) {
                 i.set_text();
+            }
+            if draft && i.view.question.is_empty() {
+                i.clear_question();
             }
             // Once shown, the box keeps what has been typed.
             if !waiting && i.view.needs_input() {
@@ -169,7 +195,7 @@ impl Page {
                 i.set_text();
             }
             i.changed(hwnd);
-            if i.view.loading() {
+            if i.view.loading() || i.view.waiting() {
                 i.animate(hwnd);
             }
         });
@@ -180,14 +206,14 @@ impl Page {
         }
     }
     pub fn focus(&self) {
-        let edit = self.with(|i| if i.view.kind == Kind::Main { i.edit } else { HWND::default() }).unwrap_or_default();
+        let edit = self.with(|i| if i.view.kind == Kind::Main { i.text_box() } else { HWND::default() }).unwrap_or_default();
         unsafe {
             let _ = SetFocus(Some(if edit.is_invalid() { self.hwnd } else { edit }));
         }
     }
     pub fn focus_search(&self) {
         self.focus();
-        if let Some(edit) = self.with(|i| i.edit) {
+        if let Some(edit) = self.with(|i| i.edit).filter(|_| !self.with(|i| i.view.chatting()).unwrap_or(false)) {
             unsafe { SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))) };
         }
     }
@@ -266,10 +292,20 @@ impl Inner {
             let _ = SetWindowTextW(self.edit, PCWSTR(text.as_ptr()));
         }
     }
-    fn text(&self) -> String {
+    fn clear_question(&mut self) {
+        self.view.question.clear();
         unsafe {
-            let mut text = vec![0u16; GetWindowTextLengthW(self.edit) as usize + 1];
-            let length = GetWindowTextW(self.edit, &mut text);
+            let _ = SetWindowTextW(self.ask, w!(""));
+        }
+    }
+    /// The box that takes what is typed: for the question while a conversation is open.
+    fn text_box(&self) -> HWND {
+        if self.view.chatting() { self.ask } else { self.edit }
+    }
+    fn text(&self, edit: HWND) -> String {
+        unsafe {
+            let mut text = vec![0u16; GetWindowTextLengthW(edit) as usize + 1];
+            let length = GetWindowTextW(edit, &mut text);
             String::from_utf16_lossy(&text[..length as usize])
         }
     }
@@ -319,33 +355,39 @@ impl Inner {
         }
     }
     fn place_edit(&mut self) {
-        if self.edit.is_invalid() {
+        let view = self.view.scroll[0].view;
+        let fixed = self.view.kind == Kind::Main;
+        Self::place(self.edit, &mut self.edit_font, self.view.edit, (!fixed).then_some(view));
+        Self::place(self.ask, &mut self.ask_font, self.view.ask, None);
+    }
+    /// Moves a text box to its place; inside `view` it scrolls with the page.
+    fn place(edit: HWND, own: &mut (f32, i32, HFONT), at: Option<(gfx::Rect, f32, i32)>, view: Option<gfx::Rect>) {
+        if edit.is_invalid() {
             return;
         }
         unsafe {
-            let Some((r, px, weight)) = self.view.edit else {
-                let _ = ShowWindow(self.edit, SW_HIDE);
+            let Some((r, px, weight)) = at else {
+                let _ = ShowWindow(edit, SW_HIDE);
                 return;
             };
-            if (self.edit_font.0, self.edit_font.1) != (px, weight) {
+            if (own.0, own.1) != (px, weight) {
                 let font = CreateFontW(-(px.round() as i32), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
-                SendMessageW(self.edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-                SendMessageW(self.edit, EM_SETMARGINS, Some(WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize)), Some(LPARAM(0)));
-                let _ = DeleteObject(self.edit_font.2.into());
-                self.edit_font = (px, weight, font);
+                SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+                SendMessageW(edit, EM_SETMARGINS, Some(WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize)), Some(LPARAM(0)));
+                let _ = DeleteObject(own.2.into());
+                *own = (px, weight, font);
             }
             let line = (px * 1.36).ceil();
-            let view = self.view.scroll[0].view;
             let y = r.y + (r.h - line) / 2.0;
             // The text box of the card scrolls with it, and must not cover the buttons below.
-            let shown = self.view.kind == Kind::Main || (y >= view.y - 1.0 && y + line <= view.bottom() + 1.0);
+            let shown = view.is_none_or(|v| y >= v.y - 1.0 && y + line <= v.bottom() + 1.0);
             let flags = SWP_NOZORDER | SWP_NOACTIVATE | if shown { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
-            let _ = SetWindowPos(self.edit, None, r.x.round() as i32, y.round() as i32, r.w as i32, line as i32, flags);
+            let _ = SetWindowPos(edit, None, r.x.round() as i32, y.round() as i32, r.w as i32, line as i32, flags);
         }
     }
 
     fn hover(&mut self, hwnd: HWND, x: f32, y: f32) {
-        let hover = self.view.hit(x, y).filter(|h| h.enabled || matches!(h.id, Id::Badge(_))).map(|h| h.id);
+        let hover = self.view.hit(x, y).filter(|h| h.enabled || matches!(h.id, Id::Badge(_) | Id::ExportToday | Id::ExportWeek)).map(|h| h.id);
         if hover == self.view.hover {
             return;
         }
@@ -378,7 +420,7 @@ impl Inner {
         (self.send)(json!({"action":"history-select","key":key}));
     }
     fn lookup(&mut self, hwnd: HWND) {
-        let text = self.text();
+        let text = self.text(self.edit);
         if text.trim().is_empty() {
             if self.view.kind == Kind::Main {
                 self.view.toast = Some(("请输入要查询的英文内容".into(), Instant::now()));
@@ -392,6 +434,15 @@ impl Inner {
             (self.send)(json!({"action":"lookup","text":text}));
         }
     }
+    fn ask(&mut self, hwnd: HWND) {
+        let text = self.text(self.ask);
+        if text.trim().is_empty() || self.view.waiting() {
+            return;
+        }
+        self.clear_question();
+        self.changed(hwnd);
+        (self.send)(json!({"action":"ask","text":text}));
+    }
     /// A click, or Enter / Space on the focused element.
     fn activate(&mut self, hwnd: HWND, id: Id) {
         if let Some(action) = self.view.action(id) {
@@ -400,6 +451,7 @@ impl Inner {
         let data = &self.view.data;
         match id {
             Id::Lookup => return self.lookup(hwnd),
+            Id::Send => return self.ask(hwnd),
             Id::History(i) => return self.select_history(hwnd, i, false),
             Id::Badge(i) => return (self.send)(Settings::badge(data, i)),
             Id::Toggle(i) => {
@@ -481,7 +533,7 @@ impl Inner {
     /// Moves the keyboard focus through everything that can be used; past either end it goes to the text box.
     fn step_focus(&mut self, hwnd: HWND, back: bool) -> bool {
         let mut stops: Vec<Option<Id>> = vec![];
-        for hit in self.view.hits.iter().filter(|h| h.enabled && h.id != Id::Term) {
+        for hit in self.view.hits.iter().filter(|h| h.enabled && !matches!(h.id, Id::Term | Id::ExportPanel)) {
             // The history is one stop with its own arrow keys.
             let id = if let Id::History(_) = hit.id { None } else { Some(hit.id) };
             if !stops.contains(&id) {
@@ -510,6 +562,7 @@ impl Inner {
         }
         match key {
             VK_TAB if self.view.kind != Kind::Popup => return self.step_focus(hwnd, down(VK_SHIFT)).then_some(true),
+            VK_ESCAPE if self.view.chatting() => (self.send)(json!({"action":"chat-close"})),
             VK_ESCAPE if self.view.kind == Kind::Settings => (self.send)(json!({"action":"close"})),
             VK_RETURN | VK_SPACE => {
                 let id = self.view.focus?;
@@ -643,7 +696,7 @@ impl Inner {
     }
     /// One step of the running animations; false when nothing moves any more.
     fn frame(&mut self) -> bool {
-        let mut moving = self.view.loading();
+        let mut moving = self.view.loading() || self.view.waiting();
         if moving {
             self.view.turn = (self.view.turn + 30.0 / 800.0) % 1.0;
         }
@@ -716,6 +769,10 @@ unsafe extern "system" fn page_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             WM_PAINT => {
                 if i.stale || i.surface.is_none() {
                     i.render(hwnd);
+                    // The animation stops while the window is hidden.
+                    if i.view.loading() || i.view.waiting() {
+                        i.animate(hwnd);
+                    }
                 }
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut paint);
@@ -748,13 +805,14 @@ unsafe extern "system" fn page_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                 let popup = i.view.kind == Kind::Popup;
                 // The frame around the text box belongs to it.
                 let near = i.view.press.is_none() && i.view.edit.is_some_and(|e| e.0.grow(8.0).has(x, y));
-                let edit = i.edit;
+                let near_ask = i.view.press.is_none() && i.view.ask.is_some_and(|e| e.0.grow(8.0).has(x, y));
+                let (edit, ask) = (i.edit, i.ask);
                 if popup && near {
                     (i.send)(json!({"action":"edit"}));
                 }
                 drop(inner);
                 if !popup {
-                    let _ = SetFocus(Some(if near { edit } else { hwnd }));
+                    let _ = SetFocus(Some(if near { edit } else if near_ask { ask } else { hwnd }));
                     if near {
                         SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
                     }
@@ -780,8 +838,13 @@ unsafe extern "system" fn page_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                 let _ = ScreenToClient(hwnd, &mut at);
                 let delta = (wp.0 >> 16) as i16 as f32;
                 if wp.0 & 8 != 0 && i.view.kind == Kind::Main {
-                    (i.send)(json!({"action":"zoom","delta":delta.signum(),"reset":false}));
+                    i.zoomed += delta;
+                    if i.zoomed.abs() >= 120.0 {
+                        (i.send)(json!({"action":"zoom","delta":i.zoomed.signum() as i32,"reset":false}));
+                        i.zoomed = 0.0;
+                    }
                 } else {
+                    i.zoomed = 0.0;
                     i.wheel(hwnd, at.x as f32, at.y as f32, delta);
                 }
             }
@@ -790,7 +853,7 @@ unsafe extern "system" fn page_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                 let _ = GetCursorPos(&mut at);
                 let _ = ScreenToClient(hwnd, &mut at);
                 let (x, y) = (at.x as f32, at.y as f32);
-                let hit = i.view.hit(x, y).filter(|h| h.enabled && h.id != Id::Term).is_some();
+                let hit = i.view.hit(x, y).filter(|h| h.enabled && !matches!(h.id, Id::Term | Id::ExportPanel)).is_some();
                 let text = i.view.kind == Kind::Main && i.block(x, y).is_some();
                 let cursor = if hit { IDC_HAND } else if text { IDC_IBEAM } else { IDC_ARROW };
                 SetCursor(LoadCursorW(None, cursor).ok());
@@ -798,7 +861,7 @@ unsafe extern "system" fn page_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             }
             WM_KEYDOWN => {
                 let used = i.key(hwnd, VIRTUAL_KEY(wp.0 as u16));
-                let edit = i.edit;
+                let edit = i.text_box();
                 drop(inner);
                 match used {
                     Some(true) => {}
@@ -817,8 +880,12 @@ unsafe extern "system" fn page_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                 }
                 i.changed(hwnd);
             }
+            WM_COMMAND if (wp.0 >> 16) as u32 == EN_CHANGE && lp.0 == i.ask.0 as isize => {
+                i.view.question = i.text(i.ask);
+                i.changed(hwnd);
+            }
             WM_COMMAND if (wp.0 >> 16) as u32 == EN_CHANGE => {
-                i.view.input = i.text();
+                i.view.input = i.text(i.edit);
                 if i.view.kind == Kind::Main {
                     (i.send)(json!({"action":"input","text":i.view.input}));
                     i.changed(hwnd);
@@ -832,7 +899,10 @@ unsafe extern "system" fn page_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                 }
             }
             EDIT_KEY => match VIRTUAL_KEY(wp.0 as u16) {
+                VK_RETURN if lp.0 == ASK as isize => i.ask(hwnd),
                 VK_RETURN => i.lookup(hwnd),
+                VK_ESCAPE if i.view.chatting() => (i.send)(json!({"action":"chat-close"})),
+                VK_ESCAPE if i.view.kind == Kind::Main => {}
                 VK_ESCAPE => (i.send)(json!({"action":"edit-cancel"})),
                 // A press on the empty text box of the card asks for the keyboard.
                 VK_LBUTTON => (i.send)(json!({"action":"edit"})),
@@ -860,8 +930,8 @@ unsafe extern "system" fn page_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
     }
 }
 
-/// Keys and hint of the text box. `popup` is 1 for the card.
-unsafe extern "system" fn edit_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM, _: usize, popup: usize) -> LRESULT {
+/// Keys and hint of a text box; `role` is `SEARCH`, `CARD` or `ASK`.
+unsafe extern "system" fn edit_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM, _: usize, role: usize) -> LRESULT {
     unsafe {
         let parent = GetParent(hwnd).ok();
         let tell = |key: VIRTUAL_KEY, extra: isize| {
@@ -874,19 +944,31 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             }
             WM_KEYDOWN if COMPOSING.get() => return DefSubclassProc(hwnd, message, wp, lp),
             WM_KEYDOWN => match VIRTUAL_KEY(wp.0 as u16) {
-                VK_RETURN => tell(VK_RETURN, 0),
-                VK_ESCAPE if popup == 1 => tell(VK_ESCAPE, 0),
-                VK_TAB if popup == 0 => tell(VK_TAB, down(VK_SHIFT) as isize),
+                VK_RETURN => tell(VK_RETURN, role as isize),
+                VK_ESCAPE => tell(VK_ESCAPE, 0),
+                VK_TAB if role != CARD => tell(VK_TAB, down(VK_SHIFT) as isize),
                 key if down(VK_CONTROL) && !down(VK_MENU) && matches!(key, VK_OEM_PLUS | VK_ADD | VK_OEM_MINUS | VK_SUBTRACT | VK_0 | VK_NUMPAD0) => tell(key, 0),
                 VK_A if down(VK_CONTROL) => {
                     SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
                 }
                 _ => return DefSubclassProc(hwnd, message, wp, lp),
             },
+            // Ctrl+Backspace deletes a word; the text box itself would insert a box character.
+            WM_CHAR if wp.0 == 0x7f => {
+                let (mut from, mut to) = (0u32, 0u32);
+                SendMessageW(hwnd, EM_GETSEL, Some(WPARAM(&mut from as *mut _ as usize)), Some(LPARAM(&mut to as *mut _ as isize)));
+                if from == to {
+                    let mut text = vec![0u16; GetWindowTextLengthW(hwnd) as usize + 1];
+                    let length = GetWindowTextW(hwnd, &mut text) as usize;
+                    let start = word_before(&text[..length], (to as usize).min(length));
+                    SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(start)), Some(LPARAM(to as isize)));
+                }
+                SendMessageW(hwnd, EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(w!("").0 as isize)));
+            }
             // Without these the text box beeps.
             WM_CHAR if matches!(wp.0, 1 | 9 | 13 | 27) => {}
-            WM_LBUTTONDOWN if popup == 1 && GetFocus() != hwnd => tell(VK_LBUTTON, 0),
-            WM_LBUTTONDOWN if GetFocus() != hwnd => {
+            WM_LBUTTONDOWN if role == CARD && GetFocus() != hwnd => tell(VK_LBUTTON, 0),
+            WM_LBUTTONDOWN if role == SEARCH && GetFocus() != hwnd => {
                 // A first click selects everything, as the search box always did.
                 let _ = SetFocus(Some(hwnd));
                 SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
@@ -894,7 +976,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             WM_KILLFOCUS | WM_SETFOCUS => {
                 COMPOSING.set(false);
                 let result = DefSubclassProc(hwnd, message, wp, lp);
-                if message == WM_KILLFOCUS || popup == 0 {
+                if message == WM_KILLFOCUS || role != CARD {
                     let _ = PostMessageW(parent, EDIT_LEFT, WPARAM(0), LPARAM(0));
                 }
                 return result;
@@ -904,11 +986,15 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                 if GetWindowTextLengthW(hwnd) == 0 {
                     let dc = GetDC(Some(hwnd));
                     let font = HGDIOBJ(SendMessageW(hwnd, WM_GETFONT, None, None).0 as _);
-                    let hint = if popup == 1 { "输入单词或短语，按 Enter 查询" } else { "输入内容" };
+                    let hint = match role {
+                        CARD => "输入单词或短语，按 Enter 查询",
+                        ASK => "继续提问，按 Enter 发送",
+                        _ => "输入内容",
+                    };
                     let mut area = RECT::default();
                     let _ = GetClientRect(hwnd, &mut area);
                     let small = CreateFontW(-15, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
-                    let old = SelectObject(dc, if popup == 1 { small.into() } else { font });
+                    let old = SelectObject(dc, if role == CARD { small.into() } else { font });
                     SetBkMode(dc, TRANSPARENT);
                     SetTextColor(dc, COLORREF(0xbaa698));
                     let mut hint: Vec<u16> = hint.encode_utf16().collect();
@@ -927,5 +1013,14 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             _ => return DefSubclassProc(hwnd, message, wp, lp),
         }
         LRESULT(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn finds_word_before_caret() {
+        let at = |text: &str| super::word_before(&text.encode_utf16().collect::<Vec<_>>(), text.encode_utf16().count());
+        assert_eq!((at(""), at("one"), at("one two"), at("one two  "), at("  ")), (0, 0, 4, 4, 0));
     }
 }

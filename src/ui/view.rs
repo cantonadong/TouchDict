@@ -21,6 +21,8 @@ const SPEAK: Icon = ("M4 13h6l7-6v20l-7-6H4zM21 12c2.5 2.1 2.5 7.9 0 10M24 8c5 4
 const COPY: Icon = ("M10 8H18A2 2 0 0 1 20 10V18A2 2 0 0 1 18 20H10A2 2 0 0 1 8 18V10A2 2 0 0 1 10 8ZM16 8V4H4v12h4", 24.0);
 const RETRY: Icon = ("M25 9v7h-7M24 16a10 10 0 1 0 1.5 9", 34.0);
 const PIN: Icon = ("M12 4h12l-2.5 7 4.5 5H10l4.5-5zM18 16v12", 34.0);
+const ASK: Icon = ("M6 4H18A2 2 0 0 1 20 6V14A2 2 0 0 1 18 16H11L6 20V16A2 2 0 0 1 4 14V6A2 2 0 0 1 6 4Z", 24.0);
+const BACK: Icon = ("M15 5L8 12L15 19", 24.0);
 const EXPORT: Icon = ("M12 3v12m-4-4 4 4 4-4M4 15v6h16v-6", 24.0);
 const TRASH: Icon = ("M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7", 24.0);
 
@@ -35,11 +37,21 @@ pub enum Kind {
 pub enum Id {
     Lookup,
     Export,
+    /// The choices above the export button, and the space around them.
+    ExportPanel,
+    ExportToday,
+    ExportWeek,
     Clear,
     Speak,
     Pin,
     Retry,
     Copy,
+    CopyResult,
+    /// Opens the questions about the result; the others belong to that page.
+    Ask,
+    Back,
+    Send,
+    AskRetry,
     /// The term of the card; a double click edits it.
     Term,
     History(usize),
@@ -123,6 +135,13 @@ pub struct View {
     pub knobs: HashMap<usize, f32>,
     /// Where the text box belongs, with its font size and weight.
     pub edit: Option<(Rect, f32, i32)>,
+    /// The same for the box of the follow-up question.
+    pub ask: Option<(Rect, f32, i32)>,
+    pub question: String,
+    /// Scrolls the conversation to its last question with the next drawing.
+    jump: bool,
+    /// Where the result was scrolled to before the conversation opened.
+    left: f32,
     pub height: f32,
     pub turn: f32,
     /// Draws the text of the input itself, for pictures without a window.
@@ -173,6 +192,10 @@ impl View {
             settings: Settings::default(),
             knobs: HashMap::new(),
             edit: None,
+            ask: None,
+            question: String::new(),
+            jump: false,
+            left: 0.0,
             height: 0.0,
             turn: 0.0,
             plain_input: false,
@@ -186,12 +209,24 @@ impl View {
             self.settings.sync(&self.data);
             return false;
         }
-        let old = std::mem::take(&mut self.data);
+        let mut old = std::mem::take(&mut self.data);
         if data["history"].is_null() {
-            data["history"] = old["history"].clone();
+            data["history"] = old["history"].take();
         }
         let state = |v: &Value| [v["state"]["Kind"].clone(), v["state"]["Selection"].clone(), v["state"]["Definition"].clone()];
+        let chat = |v: &Value| v["chat"].as_array().map(|t| (t.len(), t.last().is_some_and(|t| t["a"].is_string() || t["e"].is_string())));
+        let (was, now) = (chat(&old), chat(&data));
+        if was != now {
+            self.selected = None;
+            self.jump = now.is_some();
+            if was.is_none() {
+                self.left = self.scroll[0].y;
+            } else if now.is_none() {
+                self.scroll[0].y = self.left;
+            }
+        }
         if state(&old) != state(&data) {
+            self.question.clear();
             self.scroll[0].y = 0.0;
             self.selected = None;
             self.editing = false;
@@ -206,6 +241,14 @@ impl View {
     }
     pub fn loading(&self) -> bool {
         self.data["state"]["Kind"] == 1
+    }
+    pub fn chatting(&self) -> bool {
+        self.data["chat"].is_array()
+    }
+    /// The last question has no answer yet.
+    pub fn waiting(&self) -> bool {
+        let last = self.data["chat"].as_array().and_then(|t| t.last());
+        last.is_some_and(|t| !t["a"].is_string() && !t["e"].is_string())
     }
     /// The card asks for a word itself when nothing could be read from the screen.
     pub fn needs_input(&self) -> bool {
@@ -235,6 +278,10 @@ impl View {
     pub fn title(&self, id: Id) -> String {
         match id {
             Id::Export => "导出全部查词记录为 CSV".into(),
+            Id::ExportToday | Id::ExportWeek if !self.hits.iter().any(|h| h.id == id && h.enabled) => "这段时间没有查词记录".into(),
+            Id::Ask => "就这个结果继续提问".into(),
+            Id::Back => "返回查询结果（Esc）".into(),
+            Id::CopyResult => "复制一行，可直接粘贴到表格".into(),
             Id::Clear => "清空全部历史记录".into(),
             Id::Speak => "朗读当前英文".into(),
             Id::Term => "双击修改".into(),
@@ -289,12 +336,13 @@ impl View {
     }
 
     pub fn draw(&mut self, p: &Painter, w: f32, h: f32) {
-        // A second pass settles scroll positions beyond the end.
+        // A second pass settles scroll positions beyond the end and the room for a scrollbar.
+        let settled = |v: &Self| ([v.scroll[0].y, v.scroll[1].y], v.scroll[0].max > 0.5);
         for _ in 0..2 {
-            let before = [self.scroll[0].y, self.scroll[1].y];
+            let before = settled(self);
             self.hits.clear();
             self.blocks.clear();
-            self.edit = None;
+            (self.edit, self.ask) = (None, None);
             match self.kind {
                 Kind::Main => self.main(p, w, h),
                 Kind::Popup => self.popup(p, w, h),
@@ -303,7 +351,7 @@ impl View {
             for scroll in &mut self.scroll {
                 scroll.y = scroll.y.clamp(0.0, scroll.max.max(0.0));
             }
-            if before == [self.scroll[0].y, self.scroll[1].y] {
+            if before == settled(self) {
                 break;
             }
         }
@@ -329,28 +377,44 @@ impl View {
         let c = self.content_size();
         let f = font(c, 600, (c * 1.3).round());
         let state = &self.data["state"];
-        let speak = state["Kind"] == 2 && !s(&state["Definition"], "term").is_empty();
+        let state_kind = state["Kind"].as_i64().unwrap_or(0);
+        let speak = state_kind == 2 && !s(&state["Definition"], "term").is_empty();
+        let main = self.kind == Kind::Main;
         let pinned = self.data["pinned"] == true;
         let retry = !self.retry_text().is_empty();
         let mut look = self.plain(f);
         look.radius = radius;
-        let wide = |label: &str| p.gfx.width(label, f) + icon + gap + 2.0 * pad + 2.0;
+        let label = if pinned { "取消固顶" } else { "固顶" };
+        let bare = |label: &str| p.gfx.width(label, f) + 2.0 * pad + 2.0;
+        // A large font in a small window leaves no room for the icons.
+        let names = ["发音", label, "重试", "复制", "追问"];
+        let names = &names[..if main { 5 } else { 3 }];
+        let all: f32 = names.iter().map(|n| bare(n) + icon + gap + 8.0).sum();
+        let icons = all <= r.w + 8.0;
+        let wide = |label: &str| bare(label) + if icons { icon + gap } else { 0.0 };
+        let shape = |i: Icon, c: Color| icons.then_some((i, icon, stroke, c));
         let slate = 0xff4a_5a73;
         look.fill = 0xfff6_f9ff;
         let mut x = r.x;
-        self.button(p, Id::Speak, rect(x, r.y, wide("发音"), r.h), &look, Some((SPEAK, icon, stroke, BLUE)), gap, "发音", speak);
+        self.button(p, Id::Speak, rect(x, r.y, wide("发音"), r.h), &look, shape(SPEAK, BLUE), gap, "发音", speak);
         x += wide("发音") + 8.0;
-        let label = if pinned { "取消固顶" } else { "固顶" };
         look.fill = if pinned { SOFT } else { WHITE };
         if pinned {
             (look.line, look.ink) = (0xffb7_cdf9, BLUE);
         }
         let color = if pinned { BLUE } else { slate };
-        self.button(p, Id::Pin, rect(x, r.y, wide(label), r.h), &look, Some((PIN, icon, stroke, color)), gap, label, true);
+        self.button(p, Id::Pin, rect(x, r.y, wide(label), r.h), &look, shape(PIN, color), gap, label, true);
         let mut look = self.plain(f);
         look.radius = radius;
+        if main {
+            x += wide(label) + 8.0;
+            let ready = state_kind == 2;
+            self.button(p, Id::CopyResult, rect(x, r.y, wide("复制"), r.h), &look, shape(COPY, slate), gap, "复制", ready);
+            x += wide("复制") + 8.0;
+            self.button(p, Id::Ask, rect(x, r.y, wide("追问"), r.h), &look, shape(ASK, slate), gap, "追问", ready);
+        }
         let w = wide("重试");
-        self.button(p, Id::Retry, rect(r.right() - w, r.y, w, r.h), &look, Some((RETRY, icon, stroke, slate)), gap, "重试", retry);
+        self.button(p, Id::Retry, rect(r.right() - w, r.y, w, r.h), &look, shape(RETRY, slate), gap, "重试", retry);
     }
 
     fn main(&mut self, p: &Painter, w: f32, h: f32) {
@@ -361,7 +425,8 @@ impl View {
         // Search bar
         let bar = rect(gap, gap, w - 2.0 * gap, control + 12.0);
         p.shadow(bar, 10.0, 6.0, 24.0, SHADOW);
-        if self.focus.is_none() && !self.list_focused {
+        let chat = self.chatting();
+        if self.focus.is_none() && !self.list_focused && !chat {
             p.fill(bar.grow(3.0), 13.0, 0x122f_6bff);
         }
         p.fill(bar, 10.0, WHITE);
@@ -388,18 +453,175 @@ impl View {
         let side = side.grow(-1.0 - inside);
         let result = result.grow(-1.0 - inside);
         let foot = control + 11.0;
-        for r in [side, result] {
+        for r in &[side, result][..if chat { 1 } else { 2 }] {
             p.fill(rect(r.x, r.bottom() - foot, r.w, 1.0), 0.0, DIVIDER);
         }
         self.history_list(p, rect(side.x, side.y, side.w, side.h - foot - 10.0), c);
         let some = !self.history().is_empty();
+        let exporting = self.data["exporting"] == true;
         let look = self.plain(f);
         let half = (side.w - 10.0) / 2.0;
         let y = side.bottom() - control;
-        self.button(p, Id::Export, rect(side.x, y, half, control), &look, Some((EXPORT, icon, 2.0, 0)), 6.0, "导出", some);
+        self.button(p, Id::Export, rect(side.x, y, half, control), &look, Some((EXPORT, icon, 2.0, 0)), 6.0, if exporting { "导出中…" } else { "导出" }, some && !exporting);
+        if some && !exporting {
+            self.export_panel(p, side, y, control);
+        }
         self.button(p, Id::Clear, rect(side.x + half + 10.0, y, half, control), &look, Some((TRASH, icon, 2.0, 0)), 6.0, "清空", some);
+        if chat {
+            return self.chat(p, result, control, icon);
+        }
         self.result(p, rect(result.x, result.y, result.w, result.h - foot - 10.0), 0.0);
         self.actions(p, rect(result.x, y, result.w, control), 10.0, 8.0, icon, 2.2, 6.0);
+    }
+
+    /// The questions about the result, in place of it.
+    fn chat(&mut self, p: &Painter, r: Rect, control: f32, icon: f32) {
+        let c = self.content_size();
+        let f = font(c, 600, (c * 1.3).round());
+        let state = self.data["state"].clone();
+        let d = &state["Definition"];
+        let wide = p.gfx.width("返回", f) + icon + 6.0 + 22.0;
+        let look = self.plain(f);
+        self.button(p, Id::Back, rect(r.x, r.y, wide, control), &look, Some((BACK, icon, 2.0, 0)), 6.0, "返回", true);
+        // Term, part of speech and meaning share the rest of the line.
+        let mut x = r.x + wide + 12.0;
+        let line = c * 1.33;
+        let middle = |h: f32| r.y + (control - h) / 2.0;
+        let t = p.gfx.text(s(d, "term"), font(c + 3.0, 700, (c + 3.0) * 1.33), (r.right() - x) * 0.5, true, &[]);
+        p.text(&t, x, middle(t.h), INK);
+        x += t.w + 12.0;
+        let pos = s(d, "partOfSpeech");
+        if !pos.is_empty() {
+            let t = p.gfx.text(pos, font(c, 500, line), 120.0, true, &[]);
+            p.fill(rect(x, middle(line + 4.0), t.w + 14.0, line + 4.0), 6.0, SOFT);
+            p.text(&t, x + 7.0, middle(line), BLUE);
+            x += t.w + 26.0;
+        }
+        if r.right() - x > 30.0 {
+            let t = p.gfx.text(s(d, "meaningZh"), font(c, 400, line), r.right() - x, true, &[]);
+            p.text(&t, x, middle(t.h), SECONDARY);
+        }
+        let top = r.y + control + 12.0;
+        p.fill(rect(r.x, top, r.w, 1.0), 0.0, DIVIDER);
+        let bar = rect(r.x, r.bottom() - control - 12.0, r.w, control + 12.0);
+        self.result(p, rect(r.x, top + 1.0, r.w, bar.y - 12.0 - top - 1.0), 0.0);
+        // Question box
+        p.fill(bar, 10.0, WHITE);
+        p.border(bar, 10.0, 2.0, BLUE);
+        let wide = (p.gfx.width("发送", f) + 22.0).max(76.0);
+        let look = Look { f, radius: 8.0, fill: BLUE, line: 0, ink: WHITE, hover: [0xff22_5ae5, 0, WHITE] };
+        let ready = !self.waiting() && !self.question.trim().is_empty();
+        self.button(p, Id::Send, rect(bar.right() - 7.0 - wide, bar.y + 6.0, wide, control), &look, None, 0.0, "发送", ready);
+        let field = rect(bar.x + 14.0, bar.y + 6.0, bar.w - 14.0 - 7.0 - wide - 12.0, control);
+        self.ask = Some((field, c, 400));
+        if self.plain_input {
+            let (text, color) = if self.question.is_empty() { ("继续提问，按 Enter 发送", 0xff98_a6ba) } else { (self.question.as_str(), INK) };
+            let t = p.gfx.text(text, font(c, 400, line), field.w, true, &[]);
+            p.text(&t, field.x, field.y + (field.h - t.h) / 2.0, color);
+        }
+    }
+    /// The conversation itself; returns its bottom like `content`.
+    fn talk(&mut self, p: &Painter, r: Rect, view: Rect) -> f32 {
+        let c = self.content_size();
+        let (x, w) = (r.x, r.w);
+        let (text, single) = (font(c, 400, c * 1.6), c * 1.33);
+        let gfx = p.gfx.clone();
+        let mut y = r.y + 16.0;
+        let context = s(&self.data["state"], "Context").to_string();
+        if !context.is_empty() {
+            let context = format!("原句：{context}");
+            let h = gfx.text(&context, text, w - 32.0, false, &[]).h + 24.0;
+            p.fill(rect(x, y, w, h), 14.0, 0xfff8_fbff);
+            p.border(rect(x, y, w, h), 14.0, 1.0, BORDER);
+            self.body(p, &context, text, x + 16.0, y + 12.0, w - 32.0, SECONDARY, "", view);
+            y += h + 16.0;
+        }
+        let turns = self.data["chat"].as_array().cloned().unwrap_or_default();
+        if turns.is_empty() {
+            let t = gfx.text("可以问用法、搭配、近义词区别，或原句的语法", text, w, false, &[]);
+            p.text(&t, x + (w - t.w) / 2.0, y + 32.0, 0xff94_a3b9);
+            y += 32.0 + t.h;
+        }
+        let mut last = r.y;
+        for (i, turn) in turns.iter().enumerate() {
+            last = y;
+            let most = w * 0.75 - 32.0;
+            let t = gfx.text(s(turn, "q"), text, most, false, &[]);
+            let bubble = rect(x + w - t.w - 32.0, y, t.w + 32.0, t.h + 20.0);
+            p.fill(bubble, 14.0, SOFT);
+            self.body(p, s(turn, "q"), text, bubble.x + 16.0, y + 10.0, most, INK, "", view);
+            y = bubble.bottom() + 12.0;
+            if let Some(answer) = turn["a"].as_str() {
+                y += self.body(p, answer, font(c, 400, c * 1.7), x, y, w - 8.0, INK, "", view) + 16.0;
+            } else if let Some(error) = turn["e"].as_str() {
+                let f = font(c, 600, (c * 1.3).round());
+                let wide = gfx.width("重试", f) + 22.0;
+                let room = w - 32.0 - wide - 12.0;
+                let h = gfx.text(error, text, room, false, &[]).h.max(c + 17.0) + 24.0;
+                p.fill(rect(x, y, w, h), 14.0, 0xffff_f4f3);
+                p.border(rect(x, y, w, h), 14.0, 1.0, 0xfff2_deda);
+                let tall = gfx.text(error, text, room, false, &[]).h;
+                self.body(p, error, text, x + 16.0, y + (h - tall) / 2.0, room, 0xff9b_5a52, "", view);
+                if i + 1 == turns.len() {
+                    let look = self.plain(f);
+                    let control = c + 17.0;
+                    self.button(p, Id::AskRetry, rect(x + w - 16.0 - wide, y + (h - control) / 2.0, wide, control), &look, None, 0.0, "重试", true);
+                }
+                y += h + 16.0;
+            } else {
+                let size = c + 1.0;
+                p.spinner(rect(x, y + (single - size) / 2.0, size, size), self.turn, 0xffdc_e6fc, BLUE);
+                let t = gfx.text("正在回答，请稍候…", font(c, 400, single), w, true, &[]);
+                p.text(&t, x + size + 12.0, y, 0xff78_91bb);
+                y += single + 16.0;
+            }
+        }
+        if std::mem::take(&mut self.jump) {
+            // `draw` limits this to the end of the conversation.
+            self.scroll[0].y = (last - r.y - 12.0).max(0.0);
+        }
+        y
+    }
+
+    /// The date ranges, shown above the export button (its top at `y`) while it is in use.
+    fn export_panel(&mut self, p: &Painter, side: Rect, y: f32, control: f32) {
+        let part = |id| matches!(id, Some(Id::Export | Id::ExportPanel | Id::ExportToday | Id::ExportWeek));
+        if !part(self.hover) && !part(self.focus) {
+            return;
+        }
+        let c = self.content_size();
+        let (bold, light) = (font(c, 600, (c * 1.3).round()), font(c, 400, (c * 1.3).round()));
+        let rows = [(Id::ExportToday, "导出今天", 1), (Id::ExportWeek, "导出近 7 天", 7)].map(|(id, label, days)| {
+            // Without a known date nothing is offered.
+            let from = crate::dates::start_of(days).unwrap_or(u64::MAX);
+            let count = self.history().iter().filter(|e| e["At"].as_u64().is_some_and(|at| at >= from)).count();
+            (id, label, count)
+        });
+        let wide = p.gfx.width("导出近 7 天", bold) + p.gfx.width("500 条", light) + 20.0 + 24.0 + 12.0;
+        let h = 2.0 * control + 4.0 + 12.0;
+        let r = rect(side.x, y - 8.0 - h, wide.max(190.0).min(side.w), h);
+        // Reaches down to the button, so the pointer can cross the gap.
+        self.add(Id::ExportPanel, rect(r.x, r.y, r.w, h + 8.0), true);
+        p.shadow(r, 12.0, 6.0, 24.0, 0x4d6c_8ab8);
+        p.fill(r, 12.0, WHITE);
+        p.border(r, 12.0, 1.0, BORDER);
+        for (i, (id, label, count)) in rows.into_iter().enumerate() {
+            let row = rect(r.x + 6.0, r.y + 6.0 + i as f32 * (control + 4.0), r.w - 12.0, control);
+            let enabled = count > 0;
+            let hot = self.is_hot(id, enabled);
+            if hot {
+                p.fill(row, 8.0, 0xfff3_f7ff);
+            }
+            let dim = |c| if enabled { c } else { fade(c, 0.45) };
+            let t = p.gfx.text(label, bold, 1e4, true, &[]);
+            p.text(&t, row.x + 10.0, row.y + (row.h - t.h) / 2.0, dim(if hot { BLUE } else { 0xff31_415c }));
+            let t = p.gfx.text(&format!("{count} 条"), light, 1e4, true, &[]);
+            p.text(&t, row.right() - 10.0 - t.w, row.y + (row.h - t.h) / 2.0, dim(SECONDARY));
+            if self.focus == Some(id) {
+                p.border(row, 8.0, 2.0, BLUE);
+            }
+            self.add(id, row, enabled);
+        }
     }
 
     /// Places the text box, or draws its text when there is no window.
@@ -479,7 +701,8 @@ impl View {
         p.clip(r);
         let top = r.y - self.scroll[0].y;
         let before = self.hits.len();
-        let bottom = self.content(p, rect(r.x, top, r.w - bar, 0.0), r);
+        let area = rect(r.x, top, r.w - bar, 0.0);
+        let bottom = if self.chatting() { self.talk(p, area, r) } else { self.content(p, area, r) };
         p.unclip();
         // What is scrolled out of sight cannot be clicked.
         for hit in &mut self.hits[before..] {
@@ -701,6 +924,12 @@ impl View {
             Id::Pin => json!({"action":"pin"}),
             Id::Copy => json!({"action":"copy-example"}),
             Id::Export => json!({"action":"history-export"}),
+            Id::ExportToday => json!({"action":"history-export","days":1}),
+            Id::ExportWeek => json!({"action":"history-export","days":7}),
+            Id::CopyResult => json!({"action":"copy-result"}),
+            Id::Ask => json!({"action":"chat-open"}),
+            Id::Back => json!({"action":"chat-close"}),
+            Id::AskRetry => json!({"action":"ask-retry"}),
             Id::Clear => json!({"action":"history-clear"}),
             Id::Retry if self.kind == Kind::Main => json!({"action":"retry","text":self.retry_text()}),
             Id::Retry => json!({"action":"retry"}),

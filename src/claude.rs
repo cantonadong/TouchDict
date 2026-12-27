@@ -3,10 +3,11 @@
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::{
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::windows::process::CommandExt,
     path::PathBuf,
     process::{Command, Stdio},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -74,7 +75,8 @@ fn command() -> Result<Command> {
     Ok(command)
 }
 
-/// Runs to completion without a window; returns stdout and stderr.
+/// Runs without a window; returns stdout and stderr. Claude Code prints its JSON answer
+/// almost a second before it ends, so a complete answer is returned at once, without stderr.
 fn run(mut command: Command, input: &str, timeout: Duration) -> Result<(String, String)> {
     let mut child = command
         .creation_flags(CREATE_NO_WINDOW)
@@ -90,25 +92,45 @@ fn run(mut command: Command, input: &str, timeout: Duration) -> Result<(String, 
             String::from_utf8_lossy(&bytes).into_owned()
         })
     }
-    let stdout = drain(child.stdout.take().context("无法读取 Claude Code 输出")?);
+    let stdout = child.stdout.take().context("无法读取 Claude Code 输出")?;
+    let (sender, answer) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut bytes = Vec::new();
+        let mut done = false;
+        while !done && reader.read_until(b'\n', &mut bytes).is_ok_and(|n| n > 0) {
+            done = serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| v.is_object());
+        }
+        let _ = sender.send((String::from_utf8_lossy(&bytes).into_owned(), done));
+        // The pipe stays open until the program ends, so its last writes do not fail.
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+    });
     let stderr = drain(child.stderr.take().context("无法读取 Claude Code 输出")?);
     if let Some(mut stdin) = child.stdin.take() {
         // A failed write means the process already exited; its output says why.
         let _ = stdin.write_all(input.as_bytes());
     }
-    let deadline = Instant::now() + timeout;
-    while child.try_wait()?.is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("Claude 请求超时，请重试");
+    let Ok((stdout, done)) = answer.recv_timeout(timeout) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("Claude 请求超时，请重试");
+    };
+    // It may save its own state now; one that does not end is stopped.
+    let mut end = move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while matches!(child.try_wait(), Ok(None)) {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        std::thread::sleep(Duration::from_millis(15));
+    };
+    if done {
+        std::thread::spawn(end);
+        return Ok((stdout, String::new()));
     }
-    Ok((
-        stdout.join().unwrap_or_default(),
-        stderr.join().unwrap_or_default(),
-    ))
+    end();
+    Ok((stdout, stderr.join().unwrap_or_default()))
 }
 
 pub fn status() -> Result<Status> {

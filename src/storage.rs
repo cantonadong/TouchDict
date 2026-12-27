@@ -1,5 +1,5 @@
 use crate::{
-    model::{Definition, Entry, Selection},
+    model::{Definition, Entry, PROMPT_VERSION, Selection},
     native,
 };
 use anyhow::{Context, Result};
@@ -96,7 +96,16 @@ impl Config {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let value: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+        Self::parse(&fs::read(&path)?).or_else(|error| {
+            // Settings can be chosen again; a damaged file must not keep the app from starting.
+            crate::diagnostics::record(&format!("settings unreadable, using defaults: {error}"));
+            fs::rename(&path, path.with_extension("json.corrupt"))?;
+            native::show_error("设置文件已损坏，已恢复默认设置。原文件保留为 settings.json.corrupt。");
+            Ok(Self::default())
+        })
+    }
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let value: serde_json::Value = serde_json::from_slice(bytes)?;
         let mut c: Self = serde_json::from_value(value.clone())?;
         // Apply the new typography baseline once, including existing installations.
         if value["typographyVersion"] != 1 {
@@ -121,12 +130,6 @@ impl Config {
         });
         v["typographyVersion"] = json!(1);
         atomic_write(&path, &serde_json::to_vec_pretty(&v)?)
-    }
-    pub fn label(&self) -> String {
-        self.model
-            .strip_prefix("chatgpt:")
-            .map(|s| format!("Codex · {s}"))
-            .unwrap_or_else(|| "Codex · 尚未连接".into())
     }
 }
 #[derive(Default, Deserialize, Serialize)]
@@ -153,19 +156,14 @@ impl History {
             .iter()
             .rev()
             .find(|e| {
-                e.prompt_version == 11
+                e.prompt_version == PROMPT_VERSION
                     && e.query.eq_ignore_ascii_case(&s.text)
                     && e.context == s.context
             })
             .map(|e| e.definition.clone())
     }
     pub fn store(&mut self, s: &Selection, d: Definition) -> Result<()> {
-        let old = self.entries.iter().position(|e| {
-            e.query.eq_ignore_ascii_case(&s.text)
-                && e.context == s.context
-                && e.definition.meaning_zh == d.meaning_zh
-                && e.definition.part_of_speech == d.part_of_speech
-        });
+        let old = self.entries.iter().position(|e| e.is(&s.text, &s.context, &d));
         let (key, count) = if let Some(i) = old {
             let old = self.entries.remove(i);
             (old.key, old.count + 1)
@@ -190,11 +188,28 @@ impl History {
             context: s.context.clone(),
             definition: d,
             count,
-            prompt_version: 11,
+            prompt_version: PROMPT_VERSION,
+            last_queried_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |t| t.as_secs()),
         });
         if self.entries.len() > 500 {
             self.entries.drain(..self.entries.len() - 500);
         }
         self.save()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn reads_settings_or_reports_damage() {
+        let config = Config::parse(br#"{"model":"claude:x","resultContentFontSize":99,"typographyVersion":1}"#).unwrap();
+        assert_eq!((config.model.as_str(), config.content_font_size), ("claude:x", 24));
+        for damaged in [&b""[..], b"\0\0\0\0", br#"{"model":"cl"#, br#"{"model":5}"#] {
+            assert!(Config::parse(damaged).is_err());
+        }
     }
 }

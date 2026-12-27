@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>预览 · 追问子页（模拟数据）</title>
+<style>
+/* 尺寸和颜色取自 src/ui/view.rs，主窗口 1000 x 720，正文字号 15 */
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:#dfe6f0;font:400 15px/1.33 "Segoe UI","Microsoft YaHei UI",sans-serif;color:#12213a}
+button,input{font:inherit}button{cursor:pointer}
+.states{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;padding:12px;background:#26364a}
+.states button{border:1px solid #52647c;border-radius:7px;background:none;color:#dfe7f2;padding:5px 12px;font-size:13px}
+.states button[aria-pressed=true]{background:#fff;color:#26364a}
+#app{position:relative;width:1000px;height:720px;margin:20px auto;background:#f7f9fc;overflow:hidden}
+.bar{position:absolute;left:16px;top:16px;width:968px;height:44px;border:2px solid #2f6bff;border-radius:10px;background:#fff;padding:10px 14px}
+.panel{position:absolute;top:76px;height:628px;border:1px solid #dce5f2;border-radius:16px;background:#fff;box-shadow:0 6px 24px #6c8ab81f;padding:16px;display:flex;flex-direction:column}
+#side{left:16px;width:317px}#result{left:349px;width:635px}
+#chat{left:349px;width:635px}
+.grow{flex:1;overflow:auto;scrollbar-width:thin;scrollbar-color:#dce5f2 transparent}
+.row{height:46px;margin-bottom:4px;border-radius:10px;padding:0 13px;display:flex;align-items:center;gap:8px;color:#6f7f99}.row.on{background:#eaf1ff}
+.row b{font-weight:600;color:#4f607b}.row.on b{color:#2f6bff}
+.tag{background:#eaf1ff;color:#2f6bff;border-radius:6px;padding:2px 7px;font-weight:500}.row.on .tag{background:#fff}
+.foot{border-top:1px solid #e8edf5;padding-top:10px;height:43px;display:flex;gap:8px;flex:none}
+.btn{height:32px;border:1px solid #dce5f2;border-radius:8px;background:#fff;color:#31415c;font-weight:600;padding:0 10px;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap}
+.btn:hover:enabled{background:#f3f7ff;border-color:#b7cdf9;color:#2f6bff}
+.btn:disabled{opacity:.45;cursor:default}.btn.main{background:#2f6bff;border-color:#2f6bff;color:#fff;min-width:76px}.btn.main:hover:enabled{background:#225ae5;color:#fff}
+.btn:focus-visible{outline:2px solid #2f6bff;outline-offset:2px}
+.end{margin-left:auto}
+svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+h1{font-size:23px;line-height:1.2;margin:0 0 12px}
+.card{border:1px solid #dce5f2;border-radius:14px;background:#f8fbff;padding:16px;margin-top:12px;line-height:1.6}
+.card h2{font-size:15px;font-weight:600;color:#2f6bff;margin:0 0 12px;line-height:1.4}
+/* 追问子页 */
+.head{display:flex;align-items:center;gap:12px;padding-bottom:12px;border-bottom:1px solid #e8edf5;flex:none}
+.head b{font-size:18px}.head .mean{color:#6f7f99;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#talk{padding:16px 8px 16px 0}
+.origin{border:1px solid #dce5f2;border-radius:14px;background:#f8fbff;padding:12px 16px;line-height:1.6;color:#6f7f99}
+.hint{text-align:center;color:#94a3b9;padding-top:48px;line-height:1.6}
+.me{margin:16px 0 0 auto;width:fit-content;max-width:75%;background:#eaf1ff;border-radius:14px;padding:10px 16px;line-height:1.6;overflow-wrap:anywhere}
+.ai{margin-top:12px;max-width:88%;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+.wait{display:flex;align-items:center;gap:12px;color:#7891bb;margin-top:16px}
+.wait i{width:16px;height:16px;border-radius:50%;border:2px solid #dce6fc;border-left-color:#2f6bff;animation:t .8s linear infinite}@keyframes t{to{transform:rotate(1turn)}}
+.bad{margin-top:12px;border:1px solid #f2deda;background:#fff4f3;color:#9b5a52;border-radius:14px;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+.ask{display:flex;gap:10px;align-items:center;height:44px;border:2px solid #2f6bff;border-radius:10px;padding:0 5px 0 14px;flex:none}
+.ask input{flex:1;border:0;outline:0;background:none;color:#12213a;min-width:0}.ask input::placeholder{color:#98a6ba}
+</style></head><body>
+<nav class="states" id="states" aria-label="预览状态"></nav>
+<div id="app">
+ <div id="home">
+  <div class="bar">plummeted</div>
+  <section class="panel" id="side"><div class="grow"><div class="row on"><b>plummeted</b><span class="tag">vi</span>骤降，暴跌</div><div class="row"><b>retention</b><span class="tag">nu</span>留存，保留</div><div class="row"><b>lagging</b><span class="tag">adj</span>滞后的</div></div>
+   <div class="foot"><button class="btn" style="flex:1">导出</button><button class="btn" style="flex:1">清空</button></div></section>
+  <section class="panel" id="result"><div class="grow"><h1>plummeted</h1><span class="tag">vi</span>
+   <div class="card"><h2>原句</h2>She was shocked to find retention had plummeted.</div><div class="card"><h2>释义</h2>骤降，暴跌</div><div class="card"><h2>例句</h2>Sales plummeted after the scandal.<br>丑闻之后销量骤降。</div></div>
+   <div class="foot"><button class="btn">发音</button><button class="btn">固顶</button><button class="btn">复制</button>
+    <button class="btn" id="open"><svg viewBox="0 0 24 24"><path d="M6 4H18A2 2 0 0 1 20 6V14A2 2 0 0 1 18 16H11L6 20V16A2 2 0 0 1 4 14V6A2 2 0 0 1 6 4Z"/></svg>追问</button>
+    <button class="btn end">重试</button></div></section>
+ </div>
+ <section class="panel" id="chat" hidden>
+  <div class="head"><button class="btn" id="back"><svg viewBox="0 0 24 24"><path d="M15 5L8 12L15 19"/></svg>返回</button><b>plummeted</b><span class="tag">vi</span><span class="mean">骤降，暴跌</span></div>
+  <div class="grow" id="talk" tabindex="-1"></div>
+  <form class="ask" id="ask"><input id="text" maxlength="1000" autocomplete="off" placeholder="继续提问，按 Enter 发送" aria-label="追问内容"><button class="btn main" id="send">发送</button></form>
+ </section>
+</div>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const one=[{q:"和 drop、decline 有什么区别？",a:"三个词都表示下降，区别在速度和幅度：\n\ndecline：缓慢、逐步地下降，语气正式。\ndrop：最常用，中性，幅度可大可小。\nplummet：又快又猛地下跌，强调突然。\n\n原句用 plummeted，是说留存率短时间内大幅下跌，所以她才感到震惊。"}];
+const two=[...one,{q:"这里为什么用 had plummeted？",a:"这是过去完成时。她“发现”（was shocked to find）是过去的动作，而留存率下跌发生在发现之前，所以用 had + 过去分词。"}];
+const states={
+ "上一屏（点“追问”进入）":{home:true,talk:[]},
+ "刚进入":{talk:[]},
+ "回答中":{talk:[{q:one[0].q}]},
+ "一轮问答":{talk:one},
+ "多轮问答":{talk:two},
+ "回答失败":{talk:[...one,{q:two[1].q,e:"额度或请求频率受限，请稍后重试"}]},
+ "超长内容":{talk:[{q:"请详细说明这个词在商业新闻里的常见搭配。".repeat(6),a:"plummet 常见的主语有 sales、profits、shares、temperatures。\n".repeat(14)}]}
+};
+let talk=[],timer;
+function el(cls,text){const e=document.createElement("div");e.className=cls;if(text!==undefined)e.textContent=text;return e}
+function draw(){
+ const t=$("talk");t.replaceChildren(el("origin","原句：She was shocked to find retention had plummeted."));
+ if(!talk.length)t.append(el("hint","可以问用法、搭配、近义词区别，或原句的语法"));
+ for(const m of talk){
+  t.append(el("me",m.q));
+  if(m.a)t.append(el("ai",m.a));
+  else if(m.e){const b=el("bad"),r=document.createElement("button");b.append(el("",m.e));r.className="btn";r.textContent="重试";r.onclick=()=>{delete m.e;answer(m)};b.append(r);t.append(b)}
+  else{const w=el("wait");w.append(document.createElement("i"),"正在回答，请稍候…");t.append(w)}
+ }
+ t.scrollTop=t.scrollHeight;
+ $("send").disabled=talk.some(m=>!m.a&&!m.e)||!$("text").value.trim();
+}
+function answer(m){draw();clearTimeout(timer);timer=setTimeout(()=>{m.a="（模拟回答）这里会显示模型结合原句和释义给出的说明。";draw()},1500)}
+function show(chat){$("result").hidden=chat;$("chat").hidden=!chat;if(chat){draw();$("text").focus()}else $("open").focus({focusVisible:false})}
+$("open").onclick=()=>show(true);$("back").onclick=()=>show(false);
+addEventListener("keydown",e=>{if(e.key==="Escape"&&!$("chat").hidden)show(false)});
+$("text").oninput=()=>{$("send").disabled=talk.some(m=>!m.a&&!m.e)||!$("text").value.trim()};
+$("ask").onsubmit=e=>{e.preventDefault();const q=$("text").value.trim();if(!q||$("send").disabled)return;const m={q};talk.push(m);$("text").value="";answer(m)};
+for(const name of Object.keys(states)){
+ const b=document.createElement("button");b.textContent=name;
+ b.onclick=()=>{clearTimeout(timer);talk=structuredClone(states[name].talk);$("text").value="";show(!states[name].home);for(const x of $("states").children)x.setAttribute("aria-pressed",String(x===b))};
+ $("states").append(b);
+}
+($("states").children[+location.hash.slice(1)]||$("states").children[0]).click();
+</script></body></html>

@@ -37,7 +37,12 @@ try {
     & cargo @cargoArguments
     if ($LASTEXITCODE -ne 0) { throw 'Rust build failed.' }
     # Only replace the user's runnable EXE once compilation has succeeded.
-    Get-Process -Name 'TouchDict' -ErrorAction SilentlyContinue | Stop-Process -Force
+    $running = @(Get-Process -Name 'TouchDict' -ErrorAction SilentlyContinue)
+    if ($running) {
+        $running | Stop-Process -Force
+        # The EXE stays locked until the process is really gone.
+        $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+    }
     New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null
     Copy-Item -LiteralPath (Join-Path $projectRoot "target/$profile/TouchDict.exe") -Destination $outputPath -Force
 } finally {

@@ -3,6 +3,8 @@
 #[allow(dead_code)]
 #[path = "../src/ui/mod.rs"]
 mod ui;
+#[path = "../src/dates.rs"]
+mod dates;
 mod diagnostics {
     pub fn record(message: &str) {
         eprintln!("{message}");
@@ -27,6 +29,9 @@ fn main() {
         let mut view = View::new(kind, gfx.clone());
         view.plain_input = true;
         view.apply(state["data"].clone());
+        if state["menu"] == true {
+            view.hover = Some(ui::view::Id::Export);
+        }
         let surface = gfx.surface(w, h).unwrap();
         surface.draw(&gfx, |p| view.draw(p, w as f32, h as f32)).unwrap();
         let start = std::time::Instant::now();

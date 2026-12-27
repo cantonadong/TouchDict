@@ -2,6 +2,7 @@
 mod auth;
 mod bubble;
 mod claude;
+mod dates;
 mod desktop;
 mod diagnostics;
 mod local_tts;
@@ -15,7 +16,6 @@ mod tts_download;
 mod ui;
 
 fn main() {
-    diagnostics::record("process entry");
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|a| a == "--capture") {
         let source = args.get(2).map(String::as_str).unwrap_or("alt");
@@ -32,6 +32,7 @@ fn main() {
     }
     match native::single_instance() {
         Ok(Some(instance)) => {
+            diagnostics::record("process entry");
             if let Err(e) = desktop::run(instance) {
                 native::show_error(&format!("TouchDict 启动失败：{e:#}"));
             }
